@@ -22,7 +22,8 @@
 #pragma once
 
 #include <vector>
-#include "..\SubPic\ISubPic.h"
+#include "../compat/vsfm_compat.h"
+#include "../font/font_engine.h"
 #ifdef _VSMOD // patch m004. gradient colors
 #include "STS.h"
 #endif
@@ -40,12 +41,12 @@ public:
     CSize spd;		// output canvas size
     CPoint curpos;  // output origin point
     int hfull;		// full height
-    byte* alphamask;
+    BYTE* alphamask;
     bool isInverse;
 
     MOD_MOVEVC();
 
-    byte GetAlphaValue(int wx, int wy);
+    BYTE GetAlphaValue(int wx, int wy);
     void clear();
 };
 #endif
@@ -68,8 +69,8 @@ public:
     int yo;
 
     const DWORD* sw;
-    byte* s;
-    byte* src;
+    BYTE* s;
+    BYTE* src;
     DWORD* dst;
 
 #ifdef _VSMOD
@@ -77,7 +78,7 @@ public:
     MOD_GRADIENT mod_grad;
     MOD_MOVEVC mod_vc;
 #else
-    byte* am;
+    BYTE* am;
 #endif
 
     RasterizerNfo();
@@ -96,7 +97,7 @@ protected:
 private:
     int mWidth, mHeight;
 
-    typedef std::pair<unsigned __int64, unsigned __int64> tSpan;
+    typedef std::pair<uint64_t, uint64_t> tSpan;
     typedef std::vector<tSpan> tSpanBuffer;
 
     tSpanBuffer mOutline;
@@ -113,13 +114,12 @@ private:
 
     size_t* mpScanBuffer;
 
-    typedef unsigned char byte;
 
 protected:
     int mPathOffsetX, mPathOffsetY;
     int mOffsetX, mOffsetY;
     int mOverlayWidth, mOverlayHeight;
-    byte *mpOverlayBuffer;
+    BYTE *mpOverlayBuffer;
 
 private:
     void _TrashPath();
@@ -130,58 +130,44 @@ private:
     void _EvaluateLine(int x0, int y0, int x1, int y1);
     static void _OverlapRegion(tSpanBuffer& dst, tSpanBuffer& src, int dx, int dy);
     // helpers
-    void Draw_noAlpha_spFF_Body_0(RasterizerNfo& rnfo);
-    void Draw_noAlpha_spFF_noBody_0(RasterizerNfo& rnfo);
-    void Draw_noAlpha_sp_Body_0(RasterizerNfo& rnfo);
-    void Draw_noAlpha_sp_noBody_0(RasterizerNfo& rnfo);
-    void Draw_noAlpha_spFF_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_noAlpha_spFF_noBody_sse2(RasterizerNfo& rnfo);
-    void Draw_noAlpha_sp_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_noAlpha_sp_noBody_sse2(RasterizerNfo& rnfo);
-    void Draw_Alpha_spFF_Body_0(RasterizerNfo& rnfo);
-    void Draw_Alpha_spFF_noBody_0(RasterizerNfo& rnfo);
-    void Draw_Alpha_sp_Body_0(RasterizerNfo& rnfo);
-    void Draw_Alpha_sp_noBody_0(RasterizerNfo& rnfo);
-    void Draw_Alpha_spFF_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_Alpha_spFF_noBody_sse2(RasterizerNfo& rnfo);
-    void Draw_Alpha_sp_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_Alpha_sp_noBody_sse2(RasterizerNfo& rnfo);
+    void Draw_noAlpha_spFF_Body(RasterizerNfo& rnfo);
+    void Draw_noAlpha_spFF_noBody(RasterizerNfo& rnfo);
+    void Draw_noAlpha_sp_Body(RasterizerNfo& rnfo);
+    void Draw_noAlpha_sp_noBody(RasterizerNfo& rnfo);
+    void Draw_Alpha_spFF_Body(RasterizerNfo& rnfo);
+    void Draw_Alpha_spFF_noBody(RasterizerNfo& rnfo);
+    void Draw_Alpha_sp_Body(RasterizerNfo& rnfo);
+    void Draw_Alpha_sp_noBody(RasterizerNfo& rnfo);
 
 #ifdef _VSMOD // patch m004. gradient colors
-    void Draw_Grad_noAlpha_spFF_Body_0(RasterizerNfo& rnfo);
-    void Draw_Grad_noAlpha_spFF_noBody_0(RasterizerNfo& rnfo);
-    void Draw_Grad_noAlpha_sp_Body_0(RasterizerNfo& rnfo);
-    void Draw_Grad_noAlpha_sp_noBody_0(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_spFF_Body_0(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_spFF_noBody_0(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_sp_Body_0(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_sp_noBody_0(RasterizerNfo& rnfo);
-    void Draw_Grad_noAlpha_spFF_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_Grad_noAlpha_spFF_noBody_sse2(RasterizerNfo& rnfo);
-    void Draw_Grad_noAlpha_sp_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_Grad_noAlpha_sp_noBody_sse2(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_spFF_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_spFF_noBody_sse2(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_sp_Body_sse2(RasterizerNfo& rnfo);
-    void Draw_Grad_Alpha_sp_noBody_sse2(RasterizerNfo& rnfo);
+    void Draw_Grad_noAlpha_spFF_Body(RasterizerNfo& rnfo);
+    void Draw_Grad_noAlpha_spFF_noBody(RasterizerNfo& rnfo);
+    void Draw_Grad_noAlpha_sp_Body(RasterizerNfo& rnfo);
+    void Draw_Grad_noAlpha_sp_noBody(RasterizerNfo& rnfo);
+    void Draw_Grad_Alpha_spFF_Body(RasterizerNfo& rnfo);
+    void Draw_Grad_Alpha_spFF_noBody(RasterizerNfo& rnfo);
+    void Draw_Grad_Alpha_sp_Body(RasterizerNfo& rnfo);
+    void Draw_Grad_Alpha_sp_noBody(RasterizerNfo& rnfo);
 #endif
 public:
     Rasterizer();
     virtual ~Rasterizer();
 
-    bool BeginPath(HDC hdc);
-    bool EndPath(HDC hdc);
-    bool PartialBeginPath(HDC hdc, bool bClearPath);
-    bool PartialEndPath(HDC hdc, long dx, long dy);
+    /* Glyph outlines used to arrive via BeginPath/TextOutW/EndPath on a
+     * screen-compatible HDC, read back with GetPath(). They now come from
+     * FreeType in the same GDI path format, so everything below ScanConvert
+     * is unchanged. */
+    bool SetPath(const vsfm::GlyphPath& path);
+    bool AppendPath(const vsfm::GlyphPath& path, long dx, long dy, bool bClearPath);
     bool ScanConvert();
     bool CreateWidenedRegion(int borderX, int borderY);
     void DeleteOutlines();
     bool Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlur);
     int getOverlayWidth();
 #ifdef _VSMOD // patch m004. gradient colors
-    CRect Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int xsub, int ysub, const DWORD* switchpts, bool fBody, bool fBorder, int typ, MOD_GRADIENT& mod_grad, MOD_MOVEVC& mod_vc);
+    CRect Draw(SubPicDesc& spd, CRect& clipRect, BYTE* pAlphaMask, int xsub, int ysub, const DWORD* switchpts, bool fBody, bool fBorder, int typ, MOD_GRADIENT& mod_grad, MOD_MOVEVC& mod_vc);
 #else
-    CRect Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int xsub, int ysub, const DWORD* switchpts, bool fBody, bool fBorder);
+    CRect Draw(SubPicDesc& spd, CRect& clipRect, BYTE* pAlphaMask, int xsub, int ysub, const DWORD* switchpts, bool fBody, bool fBorder);
 #endif
     void FillSolidRect(SubPicDesc& spd, int x, int y, int nWidth, int nHeight, DWORD lColor);
 };

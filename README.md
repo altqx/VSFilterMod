@@ -1,44 +1,288 @@
-Usage
-=====
+# VSFilterMod — cross-platform
 
-    vsfm.TextSubMod(clip clip, string file[, int charset=1, float fps=-1.0, string vfr='', int accurate=0])
-    vsfm.VobSub(clip clip, string file[, int accurate=0, int track, int delay, int forced,
-                string colors, string tridx, string palette, int x, int y, int scale_x, int scale_y,
-                int alpha, string align])
+[![CI](https://github.com/altqx/VSFilterMod/actions/workflows/ci.yml/badge.svg)](https://github.com/altqx/VSFilterMod/actions/workflows/ci.yml)
+[![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)
 
-* clip: Clip to process. Only YUV420P8, YUV420P10, YUV420P16 and RGB24 are supported.
-* accurate: 1: enable accurate render for 10/16bit (~2x slower). / 0: disable (default)
+**English** | [简体中文](README.zh-CN.md)
 
-AviSynth takes the same VobSub options by name:
+A port of the VSFilterMod subtitle renderer to **Windows, Linux and macOS**.
+It ships as one library that is a **CSRI** plugin for Aegisub, an
+**AviSynth+** plugin (`TextSubMod` / `MaskSubMod`) and a **VapourSynth**
+plugin (`vsfm.TextSubMod`), plus `vsfmrender`, a command line tool that
+renders subtitles to **BDN+XML** for Blu-ray authoring.
 
-    VobSub(clip, string file, int "track", int "delay", bool "forced", string "colors", string "tridx",
-           string "palette", int "x", int "y", int "scale_x", int "scale_y", int "alpha", string "align")
+The ASS parser and the rasterizer are VSFilterMod's own, so the whole mod tag
+set renders as it always did: `\pngimg` picture backgrounds, gradients,
+moveable vector clips, `\rnd` jitter, distort, `\frs` symbol rotation,
+Z-coordinates and vertical spacing.
 
-VobSub options
------
-They are the settings of the .idx file; an option left out keeps the .idx value.
+This is HikariSub's fork. It follows the cross-platform port by
+[cgyihai/VSFilterMod](https://github.com/cgyihai/VSFilterMod) up to its v1.4.0
+(none of the effect tags it added later) and carries these changes on top:
 
-* track: language index of the .idx (`id: en, index: 1` is track 1).
-* delay: ms; positive shows the subtitles later, negative earlier.
-* forced: 1/true shows only forced subtitles.
-* colors: custom colours `"RRGGBB,RRGGBB,RRGGBB,RRGGBB"` for background, pattern, emphasis 1 and 2;
-  turns custom colours on. tridx: which of them are transparent, as in the .idx (`"1000"`: background).
-* palette: 16 `RRGGBB` colours separated by commas, replacing the .idx palette.
-* x, y: position (`org`) in the pixels of the .idx `size`.
-* scale_x, scale_y: size in %. alpha: opacity in % (0-100).
-* align: `"off"`, or `"<left|center|right> <top|center|bottom>"` to place the picture by that point at x, y.
+- `\$img(path[,xoffset,yoffset])` reads the offsets after a path written with
+  backslashes, also inside `\t`
+  ([Masaiki#3](https://github.com/Masaiki/VSFilterMod/issues/3)), and finds a relative
+  path next to the script on every platform.
+- Images attached to the script (`[Graphics]`) are found by file name without
+  case, also when the tag names a path
+  ([Masaiki#4](https://github.com/Masaiki/VSFilterMod/issues/4)).
+- CSRI `CSRI_F_BGRA` frames are drawn with straight alpha, 255 opaque, laid
+  over the frame's own alpha, as asa draws them.
 
-\$img
------
-`\$img(path[,xoffset,yoffset])` fills with a repeated PNG. The path may use `/` or `\`. Images attached
-to the script (its `[Graphics]` section, or the attachments of a Matroska file in DirectShow) are used
-first, matched by file name without case; then the path is tried as given and relative to the script.
+## Contents
 
-Knowing Issues
-=====
-* Opentype font (such as Source Han Sans) has a much smaller size when displayed vertically (used like @Source Han Sans). (subtitle renders which origin from VSFilter use GDI to render fonts, but GDI performs badly on opentype fonts.)
+- [Features](#features)
+- [Downloads](#downloads)
+- [Usage](#usage)
+- [Building](#building)
+- [Fidelity to upstream](#fidelity-to-upstream)
+- [How this differs from upstream](#how-this-differs-from-upstream)
+- [Known issues](#known-issues)
+- [Credits and licence](#credits-and-licence)
 
-Use VSFilterMod in MPC-BE
-====
-1. run `regsvr32.exe VSFilterMod.dll` with administrator privileges
-2. Select "VSFilter/xy-VSFilter" on the select of Options/Subtitles/Subtitle renderer
+## Features
+
+- **One renderer on three platforms.** Glyphs come from FreeType everywhere,
+  so Windows, Linux and macOS render the same script the same way.
+- **Upstream look, measured.** Where VSFilterMod's layout depends on GDI —
+  cell-height font sizes, synthetic bold and italic, `\frs`, `@` vertical
+  fonts, glyph fallback — the engine reproduces GDI's behaviour, worked out by
+  probing GDI directly and checked pixel by pixel against upstream.
+- **Aegisub plugin** (CSRI) for live preview.
+- **AviSynth+ plugin** with upstream's `TextSubMod` / `MaskSubMod`
+  signatures, so existing scripts and avs2bdnxml keep working.
+- **VapourSynth plugin** (API 4) with upstream's `vsfm.TextSubMod`
+  signature: 8-bit output as upstream's, 9–16-bit YUV and RGB blended at
+  full precision, also 4:2:2 and Gray.
+- **BDN+XML output** through `vsfmrender`, byte-identical to what avs2bdnxml
+  produces from this plugin's `MaskSubMod`.
+- **Embedded fonts** (`[Fonts]` attachments) work, through CSRI too.
+- **Machine-independent output**: DPI and code pages are fixed, not read from
+  the host.
+
+## Downloads
+
+Every push is built by GitHub Actions on all platforms. Tagged versions are
+published on the [Releases](https://github.com/altqx/VSFilterMod/releases) page; builds
+of any commit are under the run's *Artifacts* on the
+[Actions](https://github.com/altqx/VSFilterMod/actions) page.
+
+| Platform | Archive | Contents |
+| --- | --- | --- |
+| Windows x86_64 | `vsfiltermod-windows-x86_64-msvc` | `vsfiltermod.dll`, `vsfmrender.exe` |
+| Windows x86 (32-bit) | `vsfiltermod-windows-x86-msvc` | `vsfiltermod.dll`, `vsfmrender.exe` — for 32-bit Aegisub, AviSynth+ and avs2bdnxml |
+| Windows ARM64 | `vsfiltermod-windows-arm64-msvc` | `vsfiltermod.dll`, `vsfmrender.exe` |
+| Linux x86_64 | `vsfiltermod-linux-x86_64` | `vsfiltermod.so`, `vsfmrender` |
+| Linux aarch64 | `vsfiltermod-linux-aarch64` | `vsfiltermod.so`, `vsfmrender` |
+| macOS universal | `vsfiltermod-macos-universal` | `vsfiltermod.dylib`, `vsfmrender` — Apple Silicon and Intel in one |
+| macOS Apple Silicon | `vsfiltermod-macos-arm64` | `vsfiltermod.dylib`, `vsfmrender` |
+| macOS Intel | `vsfiltermod-macos-x86_64` | `vsfiltermod.dylib`, `vsfmrender` |
+
+Every build has FreeType and libpng linked in, all at the same pinned version,
+so they render identically. The Windows builds need no extra DLLs. The macOS
+builds need nothing outside macOS and run on macOS 11 or later (Apple
+Silicon) and 10.15 or later (Intel). The Linux builds need only fontconfig and
+zlib, which every desktop distribution has, and run on glibc 2.35 or later
+(Ubuntu 22.04, Debian 12, Fedora 36 and newer). Each release has a
+`SHA256SUMS` file.
+
+## Usage
+
+### Aegisub
+
+**Windows:** put `vsfiltermod.dll` in the `csri` folder next to
+`aegisub.exe`, restart Aegisub, and choose **CSRI/vsfiltermod_textsub** under
+*Preferences → Advanced → Video → Subtitle renderer*.
+
+**Linux / macOS:** stock Aegisub does not load CSRI plugins on these
+platforms. Apply [`docs/aegisub-csri-posix.patch`](docs/aegisub-csri-posix.patch)
+to Aegisub and rebuild it, then:
+
+```bash
+mkdir -p ~/.csri
+cp vsfiltermod.so ~/.csri/          # vsfiltermod.dylib on macOS
+chmod +x ~/.csri/vsfiltermod.so     # the loader skips files without +x
+```
+
+See [BUILD.md](BUILD.md#installing-into-aegisub) for details.
+
+### AviSynth+ and avs2bdnxml
+
+The same library is an AviSynth+ plugin:
+
+```avs
+LoadPlugin("vsfiltermod.dll")
+MaskSubMod("subtitle.ass", 1920, 1080, 23.976, 3000)   # RGBA, for avs2bdnxml
+# or, over a clip:
+# TextSubMod("subtitle.ass")
+```
+
+Any avs2bdnxml that loads scripts through AviSynth+ can use it: take the
+32-bit (`windows-x86`) build for a 32-bit avs2bdnxml or AviSynth+, the
+64-bit one otherwise.
+
+### VapourSynth
+
+The same library is a VapourSynth plugin (API 4, VapourSynth R55 or later),
+with the namespace and arguments of upstream's:
+
+```python
+import vapoursynth as vs
+core = vs.core
+core.std.LoadPlugin("vsfiltermod.dll")      # unless it is in the plugin folder
+clip = core.vsfm.TextSubMod(clip, "subtitle.ass")
+# TextSubMod(clip, file, charset=1, fps=..., vfr="timecodes.txt")
+```
+
+Clips may be YUV 4:2:0 or 4:2:2, Gray or RGB, 8 to 16 bits per sample.
+YUV420P8 and RGB24 come out exactly as from upstream's filter. Upstream drew
+10- and 16-bit clips as two 8-bit halves; here every depth is blended at its
+own precision, so `accurate=` is accepted but no longer needed. For 4:4:4,
+convert to RGB.
+
+### vsfmrender
+
+Renders a script straight to BDN+XML, without AviSynth:
+
+```bash
+vsfmrender --size 1920x1080 --fps 23.976 input.ass output.xml
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-s, --size WxH` | Frame size (default `1920x1080`) |
+| `-f, --fps RATE` | `23.976`, `24`, `25`, `29.97`, `50`, `59.94`, or an exact rational |
+| `-l, --lang CODE` | ISO 639-2 language code (default `und`) |
+| `-t, --title TEXT` | Title recorded in the index |
+| `--first N` / `--last N` | Frame range to export |
+| `--no-crop` | Full-frame images (avs2bdnxml `-a0`) |
+| `--fontdir DIR` | Use the fonts in `DIR` (recursively) ahead of installed ones; repeatable |
+| `--font-report` | List what every font the script uses resolved to |
+| `--strict-fonts` | Exit with status 3 if any font had to be substituted |
+| `-q, --quiet` | No progress output |
+
+### Same fonts on every machine
+
+A script that names a font the machine does not have gets whatever the
+platform substitutes — a different font on Windows, macOS and Linux. Three
+ways to rule that out:
+
+- **Embed the fonts** in the script (`[Fonts]`, e.g. Aegisub's *Attachments*).
+- **Share a font folder.** Fonts in it are found exactly like embedded ones,
+  ahead of installed fonts. `vsfmrender --fontdir DIR`; for Aegisub and
+  AviSynth set the `VSFM_FONT_DIRS` environment variable (several folders
+  separated by `;` on Windows, `:` elsewhere).
+- **Check.** `vsfmrender` names every substituted font after rendering, and
+  `--strict-fonts` makes that an error. For Aegisub and AviSynth, set
+  `VSFM_FONT_LOG=1` to print each font as it is resolved.
+
+## Building
+
+```bash
+meson setup build
+meson compile -C build
+meson test -C build
+```
+
+Requirements: Meson ≥ 0.59, Ninja, a C++17 compiler, FreeType ≥ 2.8,
+libpng ≥ 1.6, and fontconfig on Linux. On Windows FreeType, libpng and zlib
+are fetched as Meson subprojects. Full instructions, options and the CI
+matrix: [BUILD.md](BUILD.md).
+
+## Fidelity to upstream
+
+Measured on Windows against upstream VSFilterMod's CSRI plugin: the overlap
+(IoU) of the two renders' glyph coverage, per line. 1.000 is pixel-identical.
+
+| Test script | Covers | IoU |
+| --- | --- | --- |
+| `tests/smoke.ass` | Basic styles and positioning | 1.000 |
+| `tests/frs.ass` | `\frs` all round the circle; CJK, `\fsp`, bold, italic, wrapping | 0.977–0.999 |
+| `tests/vertical.ass` | `@` vertical fonts; punctuation, pinyin, Greek, fullwidth | 0.967–1.000 |
+| `tests/fallback.ass` | CJK and Hangul in Latin fonts | 0.985–0.999 |
+| `tests/bold.ass` | Synthetic bold, with italic, `\frs` and fallback | 0.977–1.000 |
+
+Event timing follows `MaskSubMod`'s clock exactly, single-precision rounding
+included, so BDN+XML events start and end on the same frames as upstream's.
+The remaining differences are antialiasing at glyph edges, a fraction of a
+pixel.
+
+**Across platforms the output is identical, not merely close.** Given the
+same font files, every build — Windows, Linux and macOS, x86-64 and ARM —
+produces the same pixels: there is no SIMD-, CPU- or compiler-dependent code
+path, and CI renders `tests/consistency/` on every platform and fails if any
+pixel differs from the shared `expected.txt`. What can still differ between
+machines is which fonts are installed (see *Known issues*).
+
+## How this differs from upstream
+
+**Glyphs come from FreeType, not GDI.** The engine emulates GDI where the
+layout code depends on it: a positive `LOGFONT` height is a cell height, not
+an em size (the usual reason a VSFilter script comes out the wrong size
+elsewhere); under `\frs` GDI changes the font's metrics and spaces, pivots
+and measures glyphs by undocumented rules; `@` faces lay CJK glyphs on their
+side in their GSUB `vert` forms. All of these are reproduced — see
+`src/font/font_engine.cpp`. Font *lookup* stays native: DirectWrite, CoreText
+or fontconfig.
+
+**Missing glyphs fall back as GDI's do.** A character the style's face lacks
+is taken from the face's Windows SystemLink list, then from SimSun and Malgun
+Gothic, then the macOS and Linux CJK faces, then the platform's own fallback.
+Sizing, baseline and the kerning GDI applies to such runs follow GDI.
+
+**Synthetic bold follows GDI's rule**, measured point by point, including the
+heavier strokes it uses for rotated text.
+
+**Embedded fonts work** through CSRI and on every platform: attachments go to
+FreeType instead of being installed into the OS. They are found by every name
+GDI would find them by — the Windows family name ("Source Han Sans SC
+Medium"), the typographic family, the full name, and the localized names of
+any language, including GBK/Big5/Shift-JIS-encoded names in older CJK fonts —
+and when several attached faces share a family, the one matching the
+requested weight and slant is used, as GDI picks it. Named instances of an
+attached variable font are listed the way GDI lists them ("Family Black").
+A character none of the usual fallback fonts has is looked up in the attached
+fonts (and a `--fontdir` folder) before the platform's own fallback, so it
+comes out the same on every machine.
+
+**DirectShow is gone.** The DirectShow filter, its property pages, the
+VobSub/DVB/HDMV/CC/USF/SSF/RealText parsers and the DirectX subpicture
+backends were removed; none is reachable from Aegisub, AviSynth or BDN+XML
+output. `VobSub()` is not carried over, in AviSynth or VapourSynth.
+
+**The VapourSynth plugin targets API 4** (upstream's used the retired API 3)
+and blends high bit depths properly instead of splitting samples in two.
+
+**Rendering does not depend on the machine.** DPI is pinned at 96 and
+charset-to-code-page mapping uses a fixed table. The one exception is glyph
+fallback on Windows, which follows that machine's SystemLink lists, as GDI
+does.
+
+## Known issues
+
+- A vertical `@` face that is OpenType-CFF (`@Source Han Sans`) renders in
+  that face here. Upstream's GDI cannot open CFF faces vertically and
+  silently substitutes a system font (SimSun on a Chinese Windows); copying
+  that would make output depend on the Windows locale.
+- `@MS Gothic` and `@Malgun Gothic` leave Greek and Cyrillic upright where
+  the port lays them on their side; SimSun and SimHei space a `\frs` run of
+  kana differently from other faces. Both come from GDI tables that could
+  not be recovered.
+- A face name GDI does not know, such as `@Arial`, makes GDI substitute
+  SimSun for the whole line, Latin included; here the Latin stays in the
+  style face.
+- The Linux and macOS builds render bit-for-bit like the Windows build (CI
+  checks this), but when a script names a font the machine does not have,
+  each platform substitutes its own. Embed the fonts in the script
+  (`[Fonts]`) to rule that out.
+
+## Credits and licence
+
+Based on **VSFilter** by Gabest (Guliverkli) and **VSFilterMod**. The
+AviSynth+ C API headers in `include/avisynth` come from the AviSynth+ project;
+`include/vapoursynth/VapourSynth4.h` comes from VapourSynth (LGPL 2.1).
+
+Licensed under the [GNU General Public License v2.0 or later](LICENSE), as
+upstream.

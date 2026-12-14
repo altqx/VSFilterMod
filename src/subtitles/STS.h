@@ -21,12 +21,14 @@
 
 #pragma once
 
-#include <functional>
-
-#include <atlcoll.h>
-#include <wxutil.h>
+#include "../compat/vsfm_compat.h"
 #include "TextFile.h"
-#include "GFN.h"
+
+/* Used to be in GFN.h, together with the external-subtitle finder that went
+ * with the DirectShow filter. Only the format tags are still needed, to label
+ * a parsed script and to pick a file extension when saving. */
+enum exttype { EXTSRT = 0, EXTSUB, EXTSMI, EXTPSB, EXTSSA, EXTASS, EXTIDX, EXTUSF, EXTXSS, EXTRT };
+extern const TCHAR* exttypestr[];
 
 typedef enum {TIME, FRAME} tmode; // the meaning of STSEntry::start/end
 
@@ -71,7 +73,7 @@ public:
 
     bool operator == (MOD_PNGIMAGE& png);
     /**/
-    bool processData(png_structp png_ptr);
+    bool processData(png_structp png_ptr, png_infop info_ptr);
     bool initImage(CString m_fn);
     bool initImage(const BYTE* data, size_t len, CString m_fn);
     void freeImage();
@@ -188,7 +190,7 @@ public:
 
     STSStyle();
 #ifdef _VSMOD
-    STSStyle(STSStyle& s);
+    STSStyle(const STSStyle& s);
 #endif
 
     void SetDefault();
@@ -196,9 +198,9 @@ public:
     bool operator == (STSStyle& s);
     bool IsFontStyleEqual(STSStyle& s);
 #ifdef _VSMOD
-    void mod_CopyStyleFrom(STSStyle& s);
+    void mod_CopyStyleFrom(const STSStyle& s);
 
-    void operator = (STSStyle& s);
+    STSStyle& operator = (const STSStyle& s);
 #endif
     void operator = (LOGFONT& lf);
 
@@ -284,6 +286,7 @@ public:
 #ifdef _VSMOD
     CString m_resPath;
     CAtlArray<MOD_PNGIMAGE> mod_images;
+    CAtlArray<MOD_PNGIMAGE> mod_images_retired; // replaced, freed with the subtitle
 
     // index array, for fast speed
     DWORD   ind_size; // size of array
@@ -318,8 +321,6 @@ public:
     YCbCrRange     m_eYCbCrRange;
 
 public:
-    std::function<void(const CString&)> m_warning_callback;
-
     CSimpleTextSubtitle();
     virtual ~CSimpleTextSubtitle();
 
@@ -389,7 +390,7 @@ public:
 };
 
 extern BYTE CharSetList[];
-extern TCHAR* CharSetNames[];
+extern const TCHAR* CharSetNames[];
 extern int CharSetLen;
 
 class CHtmlColorMap : public CAtlMap<CString, DWORD, CStringElementTraits<CString> >
@@ -398,5 +399,6 @@ public:
     CHtmlColorMap();
 };
 extern CHtmlColorMap g_colors;
+
 
 

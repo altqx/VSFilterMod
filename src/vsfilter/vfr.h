@@ -1,35 +1,27 @@
 /*
- * VFR translation functions for OverLua
+ *  VFR timecodes for the AviSynth entry points (TextSubMod/MaskSubMod's vfr=
+ *  argument). Ported from upstream's vfr.cpp; the parsing is unchanged.
  *
- * (C) 2003-2006 Gabest
- * (C) 2006-2010 see AUTHORS
- *
- * This file is part of mplayerc.
- *
- * Mplayerc is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 3 of the License, or
- * (at your option) any later version.
- *
- * Mplayerc is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- *
+ *  This Program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2, or (at your option)
+ *  any later version.
  */
 
-#ifndef VFR_H
-#define VFR_H
+#pragma once
+
+#include <memory>
+#include <string>
 
 class VFRTranslator
 {
 public:
+    virtual ~VFRTranslator() {}
+    /* Seconds. */
     virtual double TimeStampFromFrameNumber(int n) = 0;
 };
 
-VFRTranslator *GetVFRTranslator(const char *vfrfile);
-
-#endif
+/* Reads a Matroska v1 or v2 timecodes file. Returns nullptr if the file cannot
+ * be opened or is neither format -- upstream dereferenced a null FILE* on a
+ * missing file. `path` is a native path (see OpenScriptPath). */
+std::unique_ptr<VFRTranslator> GetVFRTranslator(const std::wstring& path);

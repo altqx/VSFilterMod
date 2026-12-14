@@ -19,14 +19,28 @@
  *
  */
 
-#include "stdafx.h"
 #include "STS.h"
-#include <atlbase.h>
-#include <atlconv.h>
-#include <atlstr.h>
-
-#include "RealTextParser.h"
+#include "../compat/vsfm_compat.h"
+#include "../compat/det_float.h"
+#include "../font/font_engine.h"
 #include <fstream>
+
+/* Was in GFN.h, next to the external-subtitle finder. */
+const TCHAR* exttypestr[] =
+{
+    _T(".srt"), _T(".sub"), _T(".smi"), _T(".psb"),
+    _T(".ssa"), _T(".ass"), _T(".idx"), _T(".usf"),
+    _T(".xss"), _T(".rt")
+};
+
+/* (((h * 60 + m) * 60) + s) * 1000 + ms, wrapping at 32 bits as upstream's
+ * int arithmetic did, rather than overflowing undefinedly on absurd times. */
+static int HmsToMs(int h, int m, int s, int ms)
+{
+    using vsfm::WrapAdd;
+    using vsfm::WrapMul;
+    return WrapAdd(WrapMul(WrapAdd(WrapMul(WrapAdd(WrapMul(h, 60), m), 60), s), 1000), ms);
+}
 
 static long revcolor(long c)
 {
@@ -37,7 +51,7 @@ static long revcolor(long c)
 
 struct htmlcolor
 {
-    TCHAR* name;
+    const TCHAR* name;
     DWORD color;
 } hmtlcolors[] =
 {
@@ -221,7 +235,7 @@ BYTE CharSetList[] =
     BALTIC_CHARSET
 };
 
-TCHAR* CharSetNames[] =
+const TCHAR* CharSetNames[] =
 {
     _T("ANSI"),
     _T("DEFAULT"),
@@ -249,12 +263,9 @@ int CharSetLen = countof(CharSetList);
 
 //
 
-static DWORD CharSetToCodePage(DWORD dwCharSet)
-{
-    CHARSETINFO cs = {0};
-    ::TranslateCharsetInfo((DWORD *)dwCharSet, &cs, TCI_SRCCHARSET);
-    return cs.ciACP;
-}
+/* CharSetToCodePage now lives in compat/text_compat: a fixed table rather than
+ * TranslateCharsetInfo, which consults the host's installed fonts and locale
+ * and so could decode the same script differently on different machines. */
 
 int FindChar(CStringW str, WCHAR c, int pos, bool fUnicode, int CharSet)
 {
@@ -270,7 +281,7 @@ int FindChar(CStringW str, WCHAR c, int pos, bool fUnicode, int CharSet)
         WCHAR c2 = str[i];
 
         if(IsDBCSLeadByteEx(cp, (BYTE)c2)) i++;
-        else if(i >= pos)
+        else if((ptrdiff_t)i >= pos)   // pos may be negative, as with upstream's int i
         {
             if(c2 == c) return(i);
         }
@@ -531,14 +542,14 @@ static bool OpenSubRipper(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
                     break;
                 }
 
-                str += tmp + '\n';
+                str += tmp + L'\n';   // L'': with a char, 32-bit MSVC finds the call ambiguous
             }
 
             ret.Add(
                 SubRipper2SSA(str, CharSet),
                 file->IsUnicode(),
-                (((hh1 * 60 + mm1) * 60) + ss1) * 1000 + ms1,
-                (((hh2 * 60 + mm2) * 60) + ss2) * 1000 + ms2);
+                HmsToMs(hh1, mm1, ss1, ms1),
+                HmsToMs(hh2, mm2, ss2, ms2));
         }
         else if(c != EOF) // might be another format
         {
@@ -571,8 +582,8 @@ static bool OpenOldSubRipper(CTextFile* file, CSimpleTextSubtitle& ret, int Char
             ret.Add(
                 buff.Mid(buff.Find('}', buff.Find('}') + 1) + 1),
                 file->IsUnicode(),
-                (((hh1 * 60 + mm1) * 60) + ss1) * 1000,
-                (((hh2 * 60 + mm2) * 60) + ss2) * 1000);
+                HmsToMs(hh1, mm1, ss1, 0),
+                HmsToMs(hh2, mm2, ss2, 0));
         }
         else if(c != EOF) // might be another format
         {
@@ -600,7 +611,10 @@ static bool OpenSubViewer(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
             for(size_t i = 0; i < buff.GetLength() && buff[i] == '[';)
             {
                 int j = buff.Find(']', ++i);
-                if(j < i) break;
+                /* Find returns -1 when there is no ']'; upstream's int index
+                 * made that compare below i. Against a size_t it does not,
+                 * and the loop then wrapped i around to 0 forever. */
+                if(j < 0 || (size_t)j < i) break;
 
                 CStringW tag = buff.Mid(i, j - i);
                 tag.Trim();
@@ -617,11 +631,11 @@ static bool OpenSubViewer(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
                 i = j;
 
                 if(tag == L"font")
-                    font = def.fontName.CompareNoCase(WToT(param)) ? param : L"";
+                    font = def.fontName.CompareNoCase(WToT(param)) ? param : CStringW();
                 else if(tag == L"colf")
-                    color = def.colors[0] != wcstol(((LPCWSTR)param) + 2, 0, 16) ? param : L"";
+                    color = def.colors[0] != vsfm::WcsToL(((LPCWSTR)param) + 2, 0, 16) ? param : CStringW();
                 else if(tag == L"size")
-                    size = def.fontSize != wcstol(param, 0, 10) ? param : L"";
+                    size = def.fontSize != vsfm::WcsToL(param, 0, 10) ? param : CStringW();
                 else if(tag == L"style")
                 {
                     if(param.Find(L"no") >= 0)
@@ -665,8 +679,8 @@ static bool OpenSubViewer(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
 
             ret.Add(str,
                     file->IsUnicode(),
-                    (((hh1 * 60 + mm1) * 60) + ss1) * 1000 + hs1 * 10,
-                    (((hh2 * 60 + mm2) * 60) + ss2) * 1000 + hs2 * 10);
+                    HmsToMs(hh1, mm1, ss1, vsfm::WrapMul(hs1, 10)),
+                    HmsToMs(hh2, mm2, ss2, vsfm::WrapMul(hs2, 10)));
         }
         else if(c != EOF) // might be another format
         {
@@ -786,9 +800,8 @@ static CStringW MicroDVD2SSA(CStringW str, bool fUnicode, int CharSet)
                     fRestore[FONTSIZE] = (iswupper(code[1]) == 0);
                     code.MakeLower();
 
-                    float size;
-                    swscanf(code, L"{s:%f", &size);
-                    code.Format(L"{\\fs%f}", size);
+                    const float size = vsfm::WcsToF((LPCWSTR)code + 3, NULL);
+                    code = L"{\\fs" + CStringW(vsfm::FormatFloatW(size).c_str()) + L"}";
                     ret += code;
                 }
                 else if(!wcsnicmp(code, L"{h:", 3))
@@ -941,7 +954,7 @@ static bool OpenMicroDVD(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet)
             if(fCheck2 && ret.GetCount())
             {
                 STSEntry& stse = ret[ret.GetCount()-1];
-                stse.end = min(stse.end, start);
+                stse.end = std::min(stse.end, start);
                 fCheck2 = false;
             }
 
@@ -1044,7 +1057,7 @@ static CStringW SMI2SSA(CStringW str, int CharSet)
                     DWORD val;
                     if(g_colors.Lookup(CString(arg), val))
                         color = (DWORD)val;
-                    else if((color = wcstol(arg, NULL, 16)) == 0)
+                    else if((color = vsfm::WcsToL(arg, NULL, 16)) == 0)
                         color = 0x00ffffff;  // default is white
 
                     arg.Format(L"%02x%02x%02x", color & 0xff, (color >> 8) & 0xff, (color >> 16) & 0xff);
@@ -1089,7 +1102,7 @@ static CStringW SMI2SSA(CStringW str, int CharSet)
                 CString key = WToT(arg);
                 void* val;
                 if(g_colors.Lookup(key, val)) color = (DWORD)val;
-                else color = wcstol(arg, NULL, 16);
+                else color = vsfm::WcsToL(arg, NULL, 16);
 
                 arg.Format(L"%02x%02x%02x", color&0xff, (color>>8)&0xff, (color>>16)&0xff);
             }
@@ -1214,8 +1227,8 @@ static bool OpenVPlayer(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet)
             CStringW str = buff.Mid(buff.Find(':', buff.Find(':', buff.Find(':') + 1) + 1) + 1);
             ret.Add(str,
                     file->IsUnicode(),
-                    (((hh * 60 + mm) * 60) + ss) * 1000,
-                    (((hh * 60 + mm) * 60) + ss) * 1000 + 1000 + 50 * str.GetLength());
+                    HmsToMs(hh, mm, ss, 0),
+                    HmsToMs(hh, mm, ss, 1000) + 50 * str.GetLength());
         }
         else if(c != EOF) // might be another format
         {
@@ -1250,14 +1263,22 @@ int GetInt(CStringW& buff, char sep = ',') //throw(...)
     str = GetStr(buff, sep);
     str.MakeLower();
 
-    CStringW fmtstr = str.GetLength() > 2 && (str.Left(2) == L"&h" || str.Left(2) == L"0x")
-                      ? str = str.Mid(2), L"%x"
-                              : L"%d";
+    int base = 10;
+    if(str.GetLength() > 2 && (str.Left(2) == L"&h" || str.Left(2) == L"0x"))
+    {
+        str = str.Mid(2);
+        base = 16;
+    }
 
-    int ret;
-    if(swscanf(str, fmtstr, &ret) != 1) throw 1;
+    /* Upstream used swscanf's %d / %x, whose result is undefined when the
+     * value does not fit an int -- e.g. a colour written in decimal with an
+     * alpha byte, 4294967295. Here it wraps to 32 bits, on every platform. */
+    const wchar_t* s = str;
+    wchar_t* e = NULL;
+    const long long v = std::wcstoll(s, &e, base);
+    if(e == s) throw 1;
 
-    return(ret);
+    return (int)(uint32_t)(unsigned long long)v;
 }
 
 double GetFloat(CStringW& buff, char sep = ',') //throw(...)
@@ -1267,12 +1288,24 @@ double GetFloat(CStringW& buff, char sep = ',') //throw(...)
     str = GetStr(buff, sep);
     str.MakeLower();
 
-    float ret;
-    if(swscanf(str, L"%f", &ret) != 1) throw 1;
+    /* swscanf's %f, but always with '.' as the decimal point, whatever
+     * locale the host application has set. */
+    const wchar_t* s = str;
+    wchar_t* e = NULL;
+    const float ret = vsfm::WcsToF(s, &e);
+    if(e == s) throw 1;
 
     return((double)ret);
 }
 
+/* Decodes one [Fonts] attachment (SSA's variant of uuencoding) and registers
+ * it with the glyph engine.
+ *
+ * The original installed the font into the OS -- AddFontMemResourceEx, with a
+ * "write it to %TEMP% and call AddFontResource" fallback. That was Windows
+ * only, mutated machine-wide state, and left the temp file behind. FreeType
+ * can simply be handed the bytes, which also means attached fonts now work
+ * through CSRI, where they never did before. */
 static bool LoadFont(CString& font)
 {
     int len = font.GetLength();
@@ -1304,47 +1337,9 @@ static bool LoadFont(CString& font)
         pData[datalen++] = ((pData[(len&~3)+1] & 15) << 4) | ((pData[(len&~3)+2] >> 2) & 15);
     }
 
-    HANDLE hFont = INVALID_HANDLE_VALUE;
+    if(datalen <= 0) return(false);
 
-    if(HMODULE hModule = LoadLibrary(_T("GDI32.DLL")))
-    {
-        typedef HANDLE(WINAPI * PAddFontMemResourceEx)(IN PVOID, IN DWORD, IN PVOID , IN DWORD*);
-        if(PAddFontMemResourceEx f = (PAddFontMemResourceEx)GetProcAddress(hModule, "AddFontMemResourceEx"))
-        {
-            DWORD cFonts;
-            hFont = f(pData, datalen, NULL, &cFonts);
-        }
-
-        FreeLibrary(hModule);
-    }
-
-    if(hFont == INVALID_HANDLE_VALUE)
-    {
-        TCHAR path[_MAX_PATH];
-        GetTempPath(_MAX_PATH, path);
-
-        DWORD chksum = 0;
-        for(ptrdiff_t i = 0, j = datalen >> 2; i < j; i++)
-            chksum += ((DWORD*)(BYTE*)pData)[i];
-
-        CString fn;
-        fn.Format(_T("%sfont%08x.ttf"), path, chksum);
-
-        CFileStatus	fs;
-        if(!CFileGetStatus(fn, fs))
-        {
-            CFile f;
-            if(f.Open(fn, CFile::modeCreate | CFile::modeWrite | CFile::typeBinary | CFile::shareDenyNone))
-            {
-                f.Write(pData, datalen);
-                f.Close();
-            }
-        }
-
-        AddFontResource(fn);
-    }
-
-    return(true);
+    return vsfm::FontEngine::Get().AddMemoryFont((const BYTE*)pData, (size_t)datalen);
 }
 
 // A [Fonts] or [Graphics] block ends at a blank line or at the next section.
@@ -1374,7 +1369,7 @@ static bool LoadUUEFont(CTextFile* file)
         if(s.IsEmpty()) break;
         if(IsSectionHeader(s))
         {
-            file->Seek(pos, CFile::begin);
+            file->Seek(pos, CTextFile::begin);
             break;
         }
         if(s.Find(_T("fontname:")) == 0)
@@ -1439,10 +1434,15 @@ bool CSimpleTextSubtitle::AddAttachedImage(CString name, const BYTE* data, size_
     t_temp.attached = true;
 
     // A reload or a second source of the same name replaces the image. The
-    // old pixels stay allocated: styles of rendered lines may still use them.
+    // old pixels stay allocated until the subtitle goes: styles of rendered
+    // lines may still use them.
     for(size_t k = 0; k < mod_images.GetCount(); k++)
         if(mod_images[k].attached && mod_images[k].filename.CompareNoCase(name) == 0)
-            return(mod_images[k] = t_temp, true);
+        {
+            mod_images_retired.Add(mod_images[k]);
+            mod_images[k] = t_temp;
+            return(true);
+        }
     mod_images.Add(t_temp);
     return(true);
 }
@@ -1470,12 +1470,16 @@ bool CSimpleTextSubtitle::FindModImage(const CString& name, const CString& dir, 
         if(mod_images[k].attached && mod_images[k].filename.CompareNoCase(base) == 0)
             return(img = mod_images[k], true);
 
+    CString diskName = name;
+#if !defined(_WIN32)
+    diskName.Replace('\\', '/');
+#endif
     for(size_t k = 0; k < mod_images.GetCount(); k++)
-        if(!mod_images[k].attached && (mod_images[k].filename == name || mod_images[k].filename == dir + name))
+        if(!mod_images[k].attached && (mod_images[k].filename == diskName || mod_images[k].filename == dir + diskName))
             return(img = mod_images[k], true);
 
     MOD_PNGIMAGE t_temp;
-    if(t_temp.initImage(name) || t_temp.initImage(dir + name)) // absolute path or default directory, then path + relative path
+    if(t_temp.initImage(diskName) || t_temp.initImage(dir + diskName))
     {
         mod_images.Add(t_temp);
         img = t_temp;
@@ -1494,7 +1498,7 @@ bool CSimpleTextSubtitle::LoadUUEFile(CTextFile* file, CString m_fn)
         if(s.IsEmpty()) break;
         if(IsSectionHeader(s))
         {
-            file->Seek(pos, CFile::begin);
+            file->Seek(pos, CTextFile::begin);
             break;
         }
         // next file
@@ -1557,7 +1561,7 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
             {
                 ret.m_dstScreenSize.cy = (ret.m_dstScreenSize.cx == 1280)
                                          ? 1024
-                                         : ret.m_dstScreenSize.cx * 3 / 4;
+                                         : vsfm::WrapMul(ret.m_dstScreenSize.cx, 3) / 4;
             }
         }
         else if(entry == L"playresy")
@@ -1576,7 +1580,7 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
             {
                 ret.m_dstScreenSize.cx = (ret.m_dstScreenSize.cy == 1024)
                                          ? 1280
-                                         : ret.m_dstScreenSize.cy * 4 / 3;
+                                         : vsfm::WrapMul(ret.m_dstScreenSize.cy, 4) / 3;
             }
         }
         else if(entry == L"wrapstyle")
@@ -1599,18 +1603,24 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
         }
         else if(entry == L"collisions")
         {
+            if(buff.IsEmpty()) continue;    // see "ycbcr matrix"
             buff = GetStr(buff);
             buff.MakeLower();
             ret.m_collisions = buff.Find(L"reverse") >= 0 ? 1 : 0;
         }
         else if(entry == L"scaledborderandshadow")
         {
+            if(buff.IsEmpty()) continue;    // see "ycbcr matrix"
             buff = GetStr(buff);
             buff.MakeLower();
             ret.m_fScaledBAS = buff.Find(L"yes") >= 0;
         }
         else if (entry == L"ycbcr matrix")
         {
+            /* "YCbCr Matrix:" with no value: GetStr would throw out of the
+             * parser -- upstream's too, and out of the host with it. A
+             * missing value leaves the default. */
+            if (buff.IsEmpty()) continue;
             buff = GetStr(buff);
             buff.MakeLower();
             if (buff.Left(4) == L"none")
@@ -1699,7 +1709,7 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
                 if(sver >= 6)	style->relativeTo = GetInt(buff);
 
                 if(sver <= 4)	style->colors[2] = style->colors[3]; // style->colors[2] is used for drawing the outline
-                if(sver <= 4)	alpha = max(min(alpha, 0xff), 0);
+                if(sver <= 4)	alpha = std::max(std::min(alpha, 0xff), 0);
                 if(sver <= 4)
                 {
                     for(ptrdiff_t i = 0; i < 3; i++) style->alpha[i] = alpha;
@@ -1710,17 +1720,17 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
                         style->alpha[i] = (BYTE)(style->colors[i] >> 24);
                         style->colors[i] &= 0xffffff;
                     }
-                if(sver >= 5)	style->fontScaleX = max(style->fontScaleX, 0);
-                if(sver >= 5)	style->fontScaleY = max(style->fontScaleY, 0);
+                if(sver >= 5)	style->fontScaleX = std::max(style->fontScaleX, 0.0);
+                if(sver >= 5)	style->fontScaleY = std::max(style->fontScaleY, 0.0);
 #ifndef _VSMOD // patch f002. negative fontspacing at style
-                if(sver >= 5)	style->fontSpacing = max(style->fontSpacing, 0);
+                if(sver >= 5)	style->fontSpacing = std::max(style->fontSpacing, 0.0);
 #endif
                 style->fontAngleX = style->fontAngleY = 0;
                 style->borderStyle = style->borderStyle == 1 ? 0 : style->borderStyle == 3 ? 1 : 0;
-                style->outlineWidthX = max(style->outlineWidthX, 0);
-                style->outlineWidthY = max(style->outlineWidthY, 0);
-                style->shadowDepthX = max(style->shadowDepthX, 0);
-                style->shadowDepthY = max(style->shadowDepthY, 0);
+                style->outlineWidthX = std::max(style->outlineWidthX, 0.0);
+                style->outlineWidthY = std::max(style->outlineWidthY, 0.0);
+                style->shadowDepthX = std::max(style->shadowDepthX, 0.0);
+                style->shadowDepthY = std::max(style->shadowDepthY, 0.0);
                 if(sver <= 4)	style->scrAlignment = (style->scrAlignment & 4) ? ((style->scrAlignment & 3) + 6) // top
                                                           : (style->scrAlignment & 8) ? ((style->scrAlignment & 3) + 3) // mid
                                                           : (style->scrAlignment & 3); // bottom
@@ -1785,7 +1795,7 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
                 if(version >= 6)marginRect.bottom = GetInt(buff);
                 Effect = WToT(GetStr(buff));
 
-                int len = min(Effect.GetLength(), buff.GetLength());
+                int len = std::min(Effect.GetLength(), buff.GetLength());
                 if(Effect.Left(len) == WToT(buff.Left(len))) Effect.Empty();
 
                 Style.TrimLeft('*');
@@ -1793,8 +1803,8 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
 
                 ret.Add(buff,
                         file->IsUnicode(),
-                        (((hh1 * 60 + mm1) * 60) + ss1) * 1000 + ms1_div10 * 10,
-                        (((hh2 * 60 + mm2) * 60) + ss2) * 1000 + ms2_div10 * 10,
+                        HmsToMs(hh1, mm1, ss1, vsfm::WrapMul(ms1_div10, 10)),
+                        HmsToMs(hh2, mm2, ss2, vsfm::WrapMul(ms2_div10, 10)),
                         Style, Actor, Effect,
                         marginRect,
                         layer);
@@ -1811,23 +1821,38 @@ static bool OpenSubStationAlpha(CTextFile* file, CSimpleTextSubtitle& ret, int C
 #ifdef _VSMOD // load png graphic from text resources
         else if(entry == L"filename")
         {
-            ret.LoadUUEFile(file, buff.Trim()); // the whole name, commas included
+            buff.Trim();
+            if(buff.IsEmpty()) continue;
+            ret.LoadUUEFile(file, buff);
         }
         else if (entry == L"update details")
         {
+            /* A script can point at a directory of resources, but only when
+             * the host is Aegisub -- otherwise any .ass file could steer an
+             * arbitrary player at an arbitrary path. The check is on the
+             * executable's own file name. */
             if (buff.IsEmpty()) continue;
-            std::vector<TCHAR> tmp(MAX_PATH);
-            size_t buflen = GetModuleFileName(0, tmp.data(), MAX_PATH);
-            CString tmpstr = tmp.data();
+
+            CString tmpstr = HostExecutablePath();
             tmpstr.MakeLower();
+
+            /* Look at the last path component only, and accept either
+             * separator so this works on POSIX too. */
             int lastSlash = tmpstr.ReverseFind(TEXT('\\'));
+            const int lastFwd = tmpstr.ReverseFind(TEXT('/'));
+            if (lastFwd > lastSlash) lastSlash = lastFwd;
             if (lastSlash > 0)
                 tmpstr = tmpstr.Mid(lastSlash);
+
             if (tmpstr.Find(TEXT("aegisub")) >= 0)
             {
                 CString resPath = GetStr(buff).Trim();
-                if (resPath.GetLength() > 0 && resPath[resPath.GetLength() - 1] != TEXT('\\'))
-                    resPath += '\\';
+                if (!resPath.IsEmpty())
+                {
+                    const TCHAR last = resPath[resPath.GetLength() - 1];
+                    if (last != TEXT('\\') && last != TEXT('/'))
+                        resPath += VSFM_PATH_SEPARATOR;
+                }
                 ret.m_resPath = resPath;
             }
         }
@@ -1879,7 +1904,7 @@ static bool OpenXombieSub(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
             {
                 ret.m_dstScreenSize.cy = (ret.m_dstScreenSize.cx == 1280)
                                          ? 1024
-                                         : ret.m_dstScreenSize.cx * 3 / 4;
+                                         : vsfm::WrapMul(ret.m_dstScreenSize.cx, 3) / 4;
             }
         }
         else if(entry == L"screenvertical")
@@ -1898,7 +1923,7 @@ static bool OpenXombieSub(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
             {
                 ret.m_dstScreenSize.cx = (ret.m_dstScreenSize.cy == 1024)
                                          ? 1280
-                                         : ret.m_dstScreenSize.cy * 4 / 3;
+                                         : vsfm::WrapMul(ret.m_dstScreenSize.cy, 4) / 3;
             }
         }
         else if(entry == L"style")
@@ -1935,14 +1960,14 @@ static bool OpenXombieSub(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
                 style->marginRect.top = style->marginRect.bottom = GetInt(buff);
                 style->charSet = GetInt(buff);
 
-                style->fontScaleX = max(style->fontScaleX, 0);
-                style->fontScaleY = max(style->fontScaleY, 0);
-                style->fontSpacing = max(style->fontSpacing, 0);
+                style->fontScaleX = std::max(style->fontScaleX, 0.0);
+                style->fontScaleY = std::max(style->fontScaleY, 0.0);
+                style->fontSpacing = std::max(style->fontSpacing, 0.0);
                 style->borderStyle = style->borderStyle == 1 ? 0 : style->borderStyle == 3 ? 1 : 0;
-                style->outlineWidthX = max(style->outlineWidthX, 0);
-                style->outlineWidthY = max(style->outlineWidthY, 0);
-                style->shadowDepthX = max(style->shadowDepthX, 0);
-                style->shadowDepthY = max(style->shadowDepthY, 0);
+                style->outlineWidthX = std::max(style->outlineWidthX, 0.0);
+                style->outlineWidthY = std::max(style->outlineWidthY, 0.0);
+                style->shadowDepthX = std::max(style->shadowDepthX, 0.0);
+                style->shadowDepthY = std::max(style->shadowDepthY, 0.0);
 
                 ret.AddStyle(StyleName, style);
             }
@@ -1983,8 +2008,8 @@ static bool OpenXombieSub(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
 
                 ret.Add(buff,
                         file->IsUnicode(),
-                        (((hh1 * 60 + mm1) * 60) + ss1) * 1000 + ms1,
-                        (((hh2 * 60 + mm2) * 60) + ss2) * 1000 + ms2,
+                        HmsToMs(hh1, mm1, ss1, ms1),
+                        HmsToMs(hh2, mm2, ss2, ms2),
                         Style, Actor, _T(""),
                         marginRect,
                         layer);
@@ -2009,25 +2034,7 @@ static bool OpenXombieSub(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet
     return(ret.GetCount() > 0);
 }
 
-#include "USFSubtitles.h"
-
-static bool OpenUSF(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet)
-{
-    CString str;
-    while(file->ReadString(str))
-    {
-        if(str.Find(_T("USFSubtitles")) >= 0)
-        {
-            CUSFSubtitles usf;
-            if(usf.Read(file->GetFilePath()) && usf.ConvertToSTS(ret))
-                return(true);
-
-            break;
-        }
-    }
-
-    return(false);
-}
+/* OpenUSF lived here; USF parsing needed MSXML and was dropped. */
 
 static CStringW MPL22SSA(CStringW str)
 {
@@ -2076,7 +2083,6 @@ static bool OpenMPL2(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet)
 
 typedef bool (*STSOpenFunct)(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet);
 
-static bool OpenRealText(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet);
 
 typedef struct
 {
@@ -2095,9 +2101,7 @@ static OpenFunctStruct OpenFuncts[] =
     OpenVPlayer, TIME, EXTSRT,
     OpenSubStationAlpha, TIME, EXTSSA,
     OpenXombieSub, TIME, EXTXSS,
-    OpenUSF, TIME, EXTUSF,
     OpenMPL2, TIME, EXTSRT,
-    OpenRealText, TIME, EXTRT,
 };
 
 static int nOpenFuncts = countof(OpenFuncts);
@@ -2129,6 +2133,10 @@ CSimpleTextSubtitle::CSimpleTextSubtitle()
 CSimpleTextSubtitle::~CSimpleTextSubtitle()
 {
     Empty();
+#ifdef _VSMOD
+    for(size_t k = 0; k < mod_images.GetCount(); k++) mod_images[k].freeImage();
+    for(size_t k = 0; k < mod_images_retired.GetCount(); k++) mod_images_retired[k].freeImage();
+#endif
 }
 /*
 CSimpleTextSubtitle::CSimpleTextSubtitle(CSimpleTextSubtitle& sts)
@@ -2172,7 +2180,7 @@ void CSimpleTextSubtitle::Copy(CSimpleTextSubtitle& sts)
     m_fUsingAutoGeneratedDefaultStyle = sts.m_fUsingAutoGeneratedDefaultStyle;
     CopyStyles(sts.m_styles);
     m_segments.Copy(sts.m_segments);
-    __super::Copy(sts);
+    CAtlArray<STSEntry>::Copy(sts);
 }
 
 void CSimpleTextSubtitle::Append(CSimpleTextSubtitle& sts, int timeoff)
@@ -2199,7 +2207,7 @@ void CSimpleTextSubtitle::Append(CSimpleTextSubtitle& sts, int timeoff)
         stse.start += timeoff;
         stse.end += timeoff;
         stse.readorder += GetCount();
-        __super::Add(stse);
+        CAtlArray<STSEntry>::Add(stse);
     }
 
     CreateSegments();
@@ -2284,7 +2292,7 @@ void CSimpleTextSubtitle::Add(CStringW str, bool fUnicode, int start, int end, C
     sub.end = end;
     sub.readorder = readorder < 0 ? GetCount() : readorder;
 
-    int n = (int)__super::GetCount();
+    int n = (int)CAtlArray<STSEntry>::GetCount();
     
     // Entries with a null duration don't belong to any segments since
     // they are not to be rendered. We choose not to skip them completely
@@ -2298,7 +2306,7 @@ void CSimpleTextSubtitle::Add(CStringW str, bool fUnicode, int start, int end, C
     size_t segmentsCount = m_segments.GetCount();
 
     if (segmentsCount == 0) { // First segment
-        n = (int)__super::Add(sub);
+        n = (int)CAtlArray<STSEntry>::Add(sub);
         STSSegment stss(start, end);
         stss.subs.Add(n);
         m_segments.Add(stss);
@@ -2308,7 +2316,7 @@ void CSimpleTextSubtitle::Add(CStringW str, bool fUnicode, int start, int end, C
         STSSegment* segmentsEnd = segmentsStart + segmentsCount;
         STSSegment* segment = std::lower_bound(segmentsStart, segmentsEnd, start, SegmentCompStart);
 
-        n = (int)__super::Add(sub);
+        n = (int)CAtlArray<STSEntry>::Add(sub);
 
         size_t i = segment - segmentsStart;
         if (i > 0 && m_segments[i - 1].end > start) {
@@ -2322,7 +2330,7 @@ void CSimpleTextSubtitle::Add(CStringW str, bool fUnicode, int start, int end, C
         else if (i < segmentsCount && start < m_segments[i].start) {
             // The new entry doesn't start in an existing segment.
             // It might even not overlap with any segment at all
-            STSSegment stss(start, min(end, m_segments[i].start));
+            STSSegment stss(start, std::min(end, m_segments[i].start));
             stss.subs.Add(n);
             m_segments.InsertAt(i, stss);
             i++;
@@ -2375,7 +2383,7 @@ void CSimpleTextSubtitle::Add(CStringW str, bool fUnicode, int start, int end, C
         if (end > m_segments[i - 1].end) {
             // The new entry ends after the last overlapping segment.
             // It might even not overlap with any segment at all
-            STSSegment stss(max(start, m_segments[i - 1].end), end);
+            STSSegment stss(std::max(start, m_segments[i - 1].end), end);
             stss.subs.Add(n);
             m_segments.InsertAt(i, stss);
         }
@@ -2446,7 +2454,7 @@ STSStyle* CSimpleTextSubtitle::CreateDefaultStyle(int CharSet)
 void CSimpleTextSubtitle::ChangeUnknownStylesToDefault()
 {
     CAtlMap<CString, STSStyle*, CStringElementTraits<CString> > unknown;
-    CString unknown_styles;
+    bool fReport = true;
 
     for(ptrdiff_t i = 0; i < GetCount(); i++)
     {
@@ -2457,27 +2465,17 @@ void CSimpleTextSubtitle::ChangeUnknownStylesToDefault()
         {
             if(!unknown.Lookup(stse.style, val))
             {
-                if(stse.style != _T("Default"))
-                {
-                    if(!unknown_styles.IsEmpty())
-                    {
-                        unknown_styles += _T(", ");
-                    }
-                    unknown_styles += stse.style;
-                }
+                /* Used to raise a modal MessageBox. Like the syntax-error
+                 * dialog below, it would hang Aegisub's render thread or a
+                 * batch BDN+XML job; the line still falls back to Default. */
+                if(fReport)
+                    TRACE("STS: unknown style \"%ls\", using Default\n", (LPCWSTR)stse.style);
 
                 unknown[stse.style] = NULL;
             }
 
             stse.style = _T("Default");
         }
-    }
-
-    if(!unknown_styles.IsEmpty() && m_warning_callback)
-    {
-        CString msg;
-        msg.Format(_T("Unknown subtitle styles were replaced with \"Default\": %s"), unknown_styles);
-        m_warning_callback(msg);
     }
 }
 
@@ -2869,28 +2867,26 @@ void CSimpleTextSubtitle::SetStr(int i, CStringW str, bool fUnicode)
     else stse.str = str;
 }
 
-static int comp1(const void* a, const void* b)
-{
-    int ret = ((STSEntry*)a)->start - ((STSEntry*)b)->start;
-    if(ret == 0) ret = ((STSEntry*)a)->layer - ((STSEntry*)b)->layer;
-    if(ret == 0) ret = ((STSEntry*)a)->readorder - ((STSEntry*)b)->readorder;
-    return(ret);
-}
-
-static int comp2(const void* a, const void* b)
-{
-    return(((STSEntry*)a)->readorder - ((STSEntry*)b)->readorder);
-}
-
+/* Upstream sorted with qsort and comparators that subtracted: the
+ * subtraction overflows for extreme values, and qsort is not stable -- glibc
+ * and MSVC order equal entries differently -- so events with equal keys (a
+ * repeated ReadOrder from CSRI data, say) could stack differently on each
+ * platform. A stable sort with plain comparisons gives one order everywhere. */
 void CSimpleTextSubtitle::Sort(bool fRestoreReadorder)
 {
-    qsort(GetData(), GetCount(), sizeof(STSEntry), !fRestoreReadorder ? comp1 : comp2);
+    STSEntry* first = GetData();
+    STSEntry* last = first + GetCount();
+    if(!fRestoreReadorder)
+        std::stable_sort(first, last, [](const STSEntry& a, const STSEntry& b) {
+            if(a.start != b.start) return a.start < b.start;
+            if(a.layer != b.layer) return a.layer < b.layer;
+            return a.readorder < b.readorder;
+        });
+    else
+        std::stable_sort(first, last, [](const STSEntry& a, const STSEntry& b) {
+            return a.readorder < b.readorder;
+        });
     CreateSegments();
-}
-
-static int intcomp(const void* i1, const void* i2)
-{
-    return(*((int*)i1) - *((int*)i2));
 }
 
 void CSimpleTextSubtitle::CreateSegments()
@@ -2908,7 +2904,11 @@ void CSimpleTextSubtitle::CreateSegments()
         breakpoints.Add(stse.end);
     }
 
-    qsort(breakpoints.GetData(), breakpoints.GetCount(), sizeof(int), intcomp);
+    /* std::sort with a real comparison: upstream's qsort comparator returned
+     * i1 - i2, which overflows for extreme times and then orders differently
+     * under each C library's qsort. (qsort was also handed a null pointer
+     * for a script with no events.) */
+    std::sort(breakpoints.GetData(), breakpoints.GetData() + breakpoints.GetCount());
 
     int* ptr = breakpoints.GetData(), prev = ptr ? *ptr : NULL;
 
@@ -2951,7 +2951,7 @@ bool CSimpleTextSubtitle::Open(CString fn, int CharSet, CString name)
 {
     Empty();
 
-    CWebTextFile f;
+    CTextFile f;
     if(!f.Open(fn)) return(false);
 
     fn.Replace('\\', '/');
@@ -2985,14 +2985,28 @@ bool CSimpleTextSubtitle::Open(CTextFile* f, int CharSet, CString name)
 
     for(ptrdiff_t i = 0; i < nOpenFuncts; i++)
     {
-        if(!OpenFuncts[i].open(f, *this, CharSet) /*|| !GetCount()*/)
+        /* The readers signal a malformed field by throwing (GetStr, GetInt),
+         * and most catch it per line. One that escapes fails that reader,
+         * as a syntax error does, instead of unwinding into the host. */
+        bool opened;
+        try
+        {
+            opened = OpenFuncts[i].open(f, *this, CharSet);
+        }
+        catch(...)
+        {
+            opened = false;
+        }
+
+        if(!opened /*|| !GetCount()*/)
         {
             if(GetCount() > 0)
             {
+                /* Used to raise a modal AfxMessageBox. This code now runs on
+                 * Aegisub's render thread and inside batch BDN+XML jobs, where
+                 * a blocking dialog would hang the host. */
                 int n = CountLines(f, pos, f->GetPosition());
-                CString s;
-                s.Format(_T("Syntax error at line %d!\t"), n + 1);
-                AfxMessageBox(s, MB_OK | MB_ICONERROR);
+                TRACE("STS: syntax error at line %d\n", n + 1);
                 Empty();
                 break;
             }
@@ -3015,7 +3029,7 @@ bool CSimpleTextSubtitle::Open(CTextFile* f, int CharSet, CString name)
         MakeIndex(0);
 #endif
 #endif
-        CWebTextFile f2;
+        CTextFile f2;
         if(f2.Open(f->GetFilePath() + _T(".style")))
             OpenSubStationAlpha(&f2, *this, CharSet);
 
@@ -3033,26 +3047,18 @@ bool CSimpleTextSubtitle::Open(CTextFile* f, int CharSet, CString name)
 
 bool CSimpleTextSubtitle::Open(BYTE* data, int len, int CharSet, CString name)
 {
-    TCHAR path[_MAX_PATH];
-    if(!GetTempPath(_MAX_PATH, path)) return(false);
+    /* Parses straight out of the caller's buffer. This used to spool `data`
+     * to a temp file and reopen it, which is what CSRI drives on every single
+     * edit while Aegisub has the script open -- a file create, write, parse
+     * and unlink per keystroke. */
+    if(data == NULL || len <= 0) return(false);
 
-    TCHAR fn[_MAX_PATH];
-    if(!GetTempFileName(path, _T("vs"), 0, fn)) return(false);
+    Empty();
 
-    FILE* tmp = _tfopen(fn, _T("wb"));
-    if(!tmp) return(false);
+    CTextFile f;
+    if(!f.OpenFromMemory(data, (size_t)len, name)) return(false);
 
-    int i = 0;
-    for(; i <= (len - 1024); i += 1024) fwrite(&data[i], 1024, 1, tmp);
-    if(len > i) fwrite(&data[i], len - i, 1, tmp);
-
-    fclose(tmp);
-
-    bool fRet = Open(fn, CharSet, name);
-
-    _tremove(fn);
-
-    return(fRet);
+    return(Open(&f, CharSet, name));
 }
 
 bool CSimpleTextSubtitle::SaveAs(CString fn, exttype et, double fps, CTextFile::enc e)
@@ -3319,7 +3325,7 @@ STSStyle::STSStyle()
 }
 
 #ifdef _VSMOD
-STSStyle::STSStyle(STSStyle& s)
+STSStyle::STSStyle(const STSStyle& s)
 {
     SetDefault();
     mod_CopyStyleFrom(s);
@@ -3429,7 +3435,7 @@ bool STSStyle::IsFontStyleEqual(STSStyle& s)
 }
 
 #ifdef _VSMOD
-void STSStyle::mod_CopyStyleFrom(STSStyle& s)
+void STSStyle::mod_CopyStyleFrom(const STSStyle& s)
 {
     marginRect = s.marginRect;
     scrAlignment = s.scrAlignment;
@@ -3483,9 +3489,10 @@ void STSStyle::mod_CopyStyleFrom(STSStyle& s)
     fontShiftY = s.fontShiftY;
 }
 
-void STSStyle::operator = (STSStyle& s)
+STSStyle& STSStyle::operator = (const STSStyle& s)
 {
     mod_CopyStyleFrom(s);
+    return *this;
 }
 #endif
 
@@ -3493,9 +3500,7 @@ void STSStyle::operator = (LOGFONT& lf)
 {
     charSet = lf.lfCharSet;
     fontName = lf.lfFaceName;
-    HDC hDC = GetDC(0);
-    fontSize = -MulDiv(lf.lfHeight, 72, GetDeviceCaps(hDC, LOGPIXELSY));
-    ReleaseDC(0, hDC);
+    fontSize = -MulDiv(lf.lfHeight, 72, VSFM_LOGPIXELSY);
 //	fontAngleZ = (float)(1.0*lf.lfEscapement/10);
     fontWeight = lf.lfWeight;
     fItalic = !!lf.lfItalic;
@@ -3506,10 +3511,8 @@ void STSStyle::operator = (LOGFONT& lf)
 LOGFONTA& operator <<= (LOGFONTA& lfa, STSStyle& s)
 {
     lfa.lfCharSet = s.charSet;
-    strncpy_s(lfa.lfFaceName, LF_FACESIZE, CStringA(s.fontName), _TRUNCATE);
-    HDC hDC = GetDC(0);
-    lfa.lfHeight = -MulDiv((int)(s.fontSize + 0.5), GetDeviceCaps(hDC, LOGPIXELSY), 72);
-    ReleaseDC(0, hDC);
+    VsfmCopyFixed(lfa.lfFaceName, LF_FACESIZE, CStringA(s.fontName));
+    lfa.lfHeight = -MulDiv((int)(s.fontSize + 0.5), VSFM_LOGPIXELSY, 72);
     lfa.lfWeight = s.fontWeight;
     lfa.lfItalic = s.fItalic ? -1 : 0;
     lfa.lfUnderline = s.fUnderline ? -1 : 0;
@@ -3520,10 +3523,8 @@ LOGFONTA& operator <<= (LOGFONTA& lfa, STSStyle& s)
 LOGFONTW& operator <<= (LOGFONTW& lfw, STSStyle& s)
 {
     lfw.lfCharSet = s.charSet;
-    wcsncpy_s(lfw.lfFaceName, LF_FACESIZE, CStringW(s.fontName), _TRUNCATE);
-    HDC hDC = GetDC(0);
-    lfw.lfHeight = -MulDiv((int)(s.fontSize + 0.5), GetDeviceCaps(hDC, LOGPIXELSY), 72);
-    ReleaseDC(0, hDC);
+    VsfmCopyFixed(lfw.lfFaceName, LF_FACESIZE, CStringW(s.fontName));
+    lfw.lfHeight = -MulDiv((int)(s.fontSize + 0.5), VSFM_LOGPIXELSY, 72);
     lfw.lfWeight = s.fontWeight;
     lfw.lfItalic = s.fItalic ? -1 : 0;
     lfw.lfUnderline = s.fUnderline ? -1 : 0;
@@ -3597,41 +3598,8 @@ STSStyle& operator <<= (STSStyle& s, CString& style)
     return(s);
 }
 
-static bool OpenRealText(CTextFile* file, CSimpleTextSubtitle& ret, int CharSet)
-{
-    wstring szFile;
-
-    CStringW buff;
-    while(file->ReadString(buff))
-    {
-        buff.Trim();
-        if(buff.IsEmpty()) continue;
-
-        szFile += CStringW(_T("\n")) + buff.GetBuffer();
-    }
-
-    CRealTextParser RealTextParser;
-    if(!RealTextParser.ParseRealText(szFile))
-        return false;
-
-    CRealTextParser::Subtitles crRealText = RealTextParser.GetParsedSubtitles();
-
-    for(map<pair<int, int>, wstring>::const_iterator i = crRealText.m_mapLines.begin();
-        i != crRealText.m_mapLines.end();
-        ++i)
-    {
-        ret.Add(
-            SubRipper2SSA(i->second.c_str(), CharSet),
-            file->IsUnicode(),
-            i->first.first,
-            i->first.second);
-    }
-
-//	std::wofstream wofsOut(L"c:/zzz.srt");
-//	RealTextParser.OutputSRT(wofsOut);
-
-    return(ret.GetCount() > 0);
-}
+/* OpenRealText lived here; the RealText parser was dropped with the other
+ * non-ASS formats. */
 
 #ifdef _VSMOD // patch m003. random text points
 bool MOD_RANDOM::operator == (MOD_RANDOM& mr)
@@ -3670,23 +3638,35 @@ MOD_PNGIMAGE::MOD_PNGIMAGE()
     alpha = 0xFF;
 }
 
-// read embedded graphics
-struct MOD_PNGMEMORY
+/* Reader state for a PNG held in memory. libpng 1.6 hides png_struct, so the
+ * old code -- which stashed the cursor directly in png_ptr->io_ptr and never
+ * checked how much was left -- had to be replaced outright. */
+struct MOD_PNGMEMSRC
 {
-    const BYTE* data;
-    size_t left;
+    const BYTE* cur;
+    const BYTE* end;
 };
 
-static void png_default_read_edata(png_structp png_ptr, png_bytep data, png_size_t length)
+static void png_read_from_memory(png_structp png_ptr, png_bytep data, png_size_t length)
 {
-    MOD_PNGMEMORY* mem = (MOD_PNGMEMORY*)png_get_io_ptr(png_ptr);
-    if(mem == NULL || length > mem->left)
-        png_error(png_ptr, "read past the end of an attached image");
+    MOD_PNGMEMSRC* src = (MOD_PNGMEMSRC*)png_get_io_ptr(png_ptr);
+    if (!src) {
+        png_error(png_ptr, "no PNG source");
+        return;
+    }
+    if ((png_size_t)(src->end - src->cur) < length) {
+        png_error(png_ptr, "truncated PNG");
+        return;
+    }
+    memcpy(data, src->cur, length);
+    src->cur += length;
+}
 
-    // read from memory
-    memcpy(data, mem->data, length);
-    mem->data += length;
-    mem->left -= length;
+static void png_read_from_stdio(png_structp png_ptr, png_bytep data, png_size_t length)
+{
+    FILE* fp = (FILE*)png_get_io_ptr(png_ptr);
+    if (!fp || fread(data, 1, length, fp) != length)
+        png_error(png_ptr, "short read");
 }
 
 bool MOD_PNGIMAGE::operator == (MOD_PNGIMAGE& png)
@@ -3696,62 +3676,51 @@ bool MOD_PNGIMAGE::operator == (MOD_PNGIMAGE& png)
            && yoffset == png.yoffset);
 }
 
-bool MOD_PNGIMAGE::processData(png_structp png_ptr)
+bool MOD_PNGIMAGE::processData(png_structp png_ptr, png_infop info_ptr)
 {
-    png_uint_32 color_type;
-    png_uint_32 bit_depth;
-
-    png_infop info_ptr;
-    int number_of_passes;
-
-    /* initialize stuff */
-    info_ptr = png_create_info_struct(png_ptr);
-    if(!info_ptr) return false;  // png_create_info_struct failed
-
-    if(setjmp(png_jmpbuf(png_ptr))) return false;  // Error during init_io
+    if (setjmp(png_jmpbuf(png_ptr))) {
+        freeImage();
+        return false;
+    }
 
     png_set_sig_bytes(png_ptr, 8);
-
     png_read_info(png_ptr, info_ptr);
 
-    width = info_ptr->width;
-    height = info_ptr->height;
-    color_type = info_ptr->color_type;
-    bit_depth = info_ptr->bit_depth;
+    width      = (int)png_get_image_width(png_ptr, info_ptr);
+    height     = (int)png_get_image_height(png_ptr, info_ptr);
+    color_type = png_get_color_type(png_ptr, info_ptr);
+    bit_depth  = png_get_bit_depth(png_ptr, info_ptr);
 
-    // palette
-    if(color_type == PNG_COLOR_TYPE_PALETTE)
+    if (width <= 0 || height <= 0) return false;
+
+    if (color_type == PNG_COLOR_TYPE_PALETTE)
         png_set_palette_to_rgb(png_ptr);
 
-    // expand to 8 bits
-    if(color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
         png_set_expand_gray_1_2_4_to_8(png_ptr);
 
-    if(png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS))
+    if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS))
         png_set_tRNS_to_alpha(png_ptr);
 
-    // Strip 16 bit depth files to 8 bit depth
-    if(bit_depth == 16)
+    if (bit_depth == 16)
         png_set_strip_16(png_ptr);
 
-    // ARGB -> RGBA
-//	if (color_type == PNG_COLOR_TYPE_RGB_ALPHA)
-//        png_set_swap_alpha(png_ptr);
-
-    // grayscale -> RGB
-    if(color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
         png_set_gray_to_rgb(png_ptr);
 
-    number_of_passes = png_set_interlace_handling(png_ptr);
+    png_set_interlace_handling(png_ptr);
     png_read_update_info(png_ptr, info_ptr);
 
-    /* read file */
-    if(setjmp(png_jmpbuf(png_ptr))) return false;  // Error during read_image
+    const png_size_t rowbytes = png_get_rowbytes(png_ptr, info_ptr);
+    bpp = (int)(rowbytes / (png_size_t)width);
 
-    bpp = info_ptr->rowbytes / width;
-    pointer = (png_bytep*) malloc(sizeof(png_bytep) * height);
-    for(int y = 0; y < height; y++)
-        pointer[y] = (png_byte*) malloc(info_ptr->rowbytes);
+    pointer = (png_bytep*)calloc((size_t)height, sizeof(png_bytep));
+    if (!pointer) return false;
+
+    for (int y = 0; y < height; y++) {
+        pointer[y] = (png_byte*)malloc(rowbytes);
+        if (!pointer[y]) { freeImage(); return false; }
+    }
 
     png_read_image(png_ptr, pointer);
     return true;
@@ -3761,58 +3730,82 @@ bool MOD_PNGIMAGE::initImage(CString m_fn)
 {
     if((m_fn == filename) && (pointer != NULL)) return true; // already loaded
 
-    char header[8];	// 8 is the maximum size that can be check
-    png_structp png_ptr;
-
     filename = m_fn;
 
-    FILE *fp = _wfopen(CT2WEX<>(m_fn, CP_THREAD_ACP), L"rb");
+    const CStringA path = CStringA(m_fn);
+#if defined(_WIN32)
+    FILE* fp = _wfopen(CStringW(m_fn), L"rb");
+#else
+    FILE* fp = fopen(path, "rb");
+#endif
+    if (!fp) return false;
+
+    char header[8];
     bool retVal = false;
+    png_structp png_ptr = NULL;
+    png_infop info_ptr = NULL;
+
     do
     {
-        if (!fp) // File could not be opened for reading
-            break;
-
-        fread(header, 1, 8, fp);
-        if (png_sig_cmp((png_bytep)header, 0, 8)) // File is not recognized as a PNG file
-            break;
+        if (fread(header, 1, 8, fp) != 8) break;
+        if (png_sig_cmp((png_bytep)header, 0, 8)) break;  // not a PNG
 
         png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-        if (!png_ptr) // png_create_read_struct failed
-            break;
+        if (!png_ptr) break;
 
-        png_init_io(png_ptr, fp);
-        retVal = processData(png_ptr);
+        info_ptr = png_create_info_struct(png_ptr);
+        if (!info_ptr) break;
+
+        /* Not png_init_io(): libpng is typically a separate shared library
+         * with its own C runtime, and a FILE* does not survive that boundary. */
+        png_set_read_fn(png_ptr, (png_voidp)fp, &png_read_from_stdio);
+        retVal = processData(png_ptr, info_ptr);
     } while (false);
-    if (fp)
-        fclose(fp);
+
+    if (png_ptr) png_destroy_read_struct(&png_ptr, info_ptr ? &info_ptr : NULL, NULL);
+    fclose(fp);
     return retVal;
 }
 
 bool MOD_PNGIMAGE::initImage(const BYTE* data, size_t len, CString m_fn)
 {
     if((m_fn == filename) && (pointer != NULL)) return true; // already loaded
-    if(data == NULL || len < 8) return false; // not loaded
-
-    char header[8];	// 8 is the maximum size that can be check
-    png_structp png_ptr;
+    if(data == NULL || len <= 8) return false;
 
     filename = m_fn;
 
-    memcpy(header, data, 8);
-    if(png_sig_cmp((png_bytep)header, 0, 8)) return false;  // File is not recognized as a PNG file
+    if (png_sig_cmp((png_bytep)data, 0, 8)) return false;  // not a PNG
 
-    MOD_PNGMEMORY mem = { data + 8, len - 8 }; // don't forget modify pointer
-    png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    if(!png_ptr) return false;  // png_create_read_struct failed
+    MOD_PNGMEMSRC src;
+    src.cur = data + 8;          // the signature is consumed up front
+    src.end = data + len;
 
-    png_set_read_fn(png_ptr, (png_voidp)&mem, &png_default_read_edata);
-    return processData(png_ptr);
+    png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png_ptr) return false;
+
+    png_infop info_ptr = png_create_info_struct(png_ptr);
+    if (!info_ptr) {
+        png_destroy_read_struct(&png_ptr, NULL, NULL);
+        return false;
+    }
+
+    png_set_read_fn(png_ptr, (png_voidp)&src, &png_read_from_memory);
+    const bool ok = processData(png_ptr, info_ptr);
+
+    png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+    return ok;
 }
 
 void MOD_PNGIMAGE::freeImage()
 {
-    if(pointer != NULL) delete [] pointer;
+    /* The rows and the row table both come from malloc; the original paired
+     * them with delete[], which is undefined behaviour and did crash on some
+     * allocators. */
+    if (pointer != NULL) {
+        for (int y = 0; y < height; y++) free(pointer[y]);
+        free(pointer);
+        pointer = NULL;
+    }
 }
 
 MOD_GRADIENT::MOD_GRADIENT()
@@ -4013,12 +4006,12 @@ CPoint MOD_JITTER::getOffset(REFERENCE_TIME rt)
     if(period == 0) period = 1;
     int rseed = (seed + rt / period) * 100;
 
-    srand(rseed);
+    vsfm_srand(rseed);
     int xamp = (offset.left + offset.right);
-    int xoffset = (xamp != 0) ? ((rand() % xamp) - offset.left) : 0;
+    int xoffset = (xamp != 0) ? ((vsfm_rand() % xamp) - offset.left) : 0;
 
     int yamp = (offset.bottom + offset.top);
-    int yoffset = (yamp != 0) ? ((rand() % yamp) - offset.top) : 0;
+    int yoffset = (yamp != 0) ? ((vsfm_rand() % yamp) - offset.top) : 0;
 
     return CPoint((int)xoffset, (int)yoffset);
 }
