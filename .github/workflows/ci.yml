@@ -485,12 +485,12 @@ jobs:
 
       - name: Test
         if: runner.os != 'Windows'
-        run: meson test -C build --print-errorlogs vapoursynth
+        run: meson test -C build --print-errorlogs vapoursynth vobsub
 
       - name: Test (Windows)
         if: runner.os == 'Windows'
         shell: cmd
-        run: meson test -C build --print-errorlogs vapoursynth
+        run: meson test -C build --print-errorlogs vapoursynth vobsub
 
       - name: Upload the manifest
         if: always()

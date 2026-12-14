@@ -10,6 +10,8 @@
 
 #include "sub_source.h"
 
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 
 #if !defined(_WIN32)
@@ -79,6 +81,138 @@ bool SubtitleSource::Open(const std::wstring& path, int charset)
     return false;
 }
 
+bool SubtitleSource::OpenVobSub(const std::wstring& path)
+{
+    try {
+        m_vobsub.reset(new CVobSubFile());
+        if (m_vobsub->Open(CString(path.c_str()))) return true;
+    } catch (...) {
+    }
+    m_vobsub.reset();
+    return false;
+}
+
+namespace {
+
+std::string Trimmed(std::string s)
+{
+    const char* ws = " \t";
+    s.erase(0, s.find_first_not_of(ws));
+    s.erase(s.find_last_not_of(ws) + 1);
+    return s;
+}
+
+std::string Lower(std::string s)
+{
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+bool ParseHexColors(const std::string& str, RGBQUAD* colors, int count)
+{
+    int n = 0;
+    size_t pos = 0;
+    while (pos <= str.size()) {
+        size_t comma = str.find(',', pos);
+        std::string token = Trimmed(str.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        pos = comma == std::string::npos ? str.size() + 1 : comma + 1;
+        if (token.empty()) return false;
+        if (token[0] == '#') token.erase(0, 1);
+        if (token.size() > 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) token.erase(0, 2);
+        if (token.empty() || token.size() > 6 || n >= count) return false;
+        char* end = nullptr;
+        unsigned long c = std::strtoul(token.c_str(), &end, 16);
+        if (*end) return false;
+        colors[n].rgbRed = (BYTE)(c >> 16);
+        colors[n].rgbGreen = (BYTE)(c >> 8);
+        colors[n].rgbBlue = (BYTE)c;
+        colors[n].rgbReserved = 0;
+        n++;
+    }
+    return n == count;
+}
+
+} // namespace
+
+std::string SubtitleSource::ConfigureVobSub(const VobSubOptions& o)
+{
+    CVobSubFile* vsf = m_vobsub.get();
+    if (!vsf) return "no subtitles are open";
+
+    if (o.hasTrack) {
+        if (o.track < 0 || o.track >= (int)countof(vsf->m_langs) || vsf->m_langs[o.track].subpos.IsEmpty()) {
+            std::string tracks;
+            for (int i = 0; i < (int)countof(vsf->m_langs); i++)
+                if (!vsf->m_langs[i].subpos.IsEmpty())
+                    tracks += (tracks.empty() ? "" : ", ") + std::to_string(i) + " ("
+                              + std::string((const char*)CStringA(vsf->m_langs[i].alt)) + ")";
+            return "track " + std::to_string(o.track) + " has no subtitles; tracks: "
+                   + (tracks.empty() ? std::string("none") : tracks);
+        }
+        vsf->m_iLang = o.track;
+    }
+    if (o.hasDelay) m_vobsubDelay = 10000LL * o.delay;
+    if (o.hasForced) vsf->m_fOnlyShowForcedSubs = o.forced;
+    if ((o.hasScaleX && o.scaleX <= 0) || (o.hasScaleY && o.scaleY <= 0))
+        return "scale_x and scale_y must be above 0";
+    if (o.hasScaleX) vsf->m_scale_x = o.scaleX;
+    if (o.hasScaleY) vsf->m_scale_y = o.scaleY;
+    if (o.hasAlpha) {
+        if (o.alpha < 0 || o.alpha > 100) return "alpha must be 0-100";
+        vsf->m_alpha = o.alpha;
+    }
+    if (o.hasX) vsf->m_x = o.x;
+    if (o.hasY) vsf->m_y = o.y;
+    if (o.hasX || o.hasY) vsf->m_org = CPoint(vsf->m_x, vsf->m_y);
+
+    if (!o.align.empty()) {
+        const std::string a = Lower(Trimmed(o.align));
+        if (a == "off" || a == "0") {
+            vsf->m_fAlign = false;
+        } else {
+            const size_t space = a.find(' ');
+            const std::string h = a.substr(0, space);
+            const std::string v = space == std::string::npos ? std::string() : Trimmed(a.substr(space + 1));
+            const int hor = h == "left" ? 0 : h == "center" ? 1 : h == "right" ? 2 : -1;
+            const int ver = v == "top" ? 0 : v == "center" ? 1 : v == "bottom" ? 2 : -1;
+            if (hor < 0 || ver < 0) return "align must be \"off\" or \"<left|center|right> <top|center|bottom>\"";
+            vsf->m_fAlign = true;
+            vsf->m_alignhor = hor;
+            vsf->m_alignver = ver;
+        }
+    }
+
+    if (!o.palette.empty()) {
+        if (!ParseHexColors(o.palette, vsf->m_orgpal, 16))
+            return "palette must be 16 RRGGBB colours separated by commas";
+    }
+
+    if (!o.colors.empty() || !o.tridx.empty()) {
+        RGBQUAD pal[4];
+        int tridx = 0;
+        if (!o.colors.empty()) {
+            if (!ParseHexColors(o.colors, pal, 4)) return "colors must be 4 RRGGBB colours separated by commas";
+        } else {
+            memcpy(pal, vsf->m_cuspal, sizeof(pal));
+        }
+        if (!o.tridx.empty()) {
+            const std::string t = Trimmed(o.tridx);
+            if (t.size() != 4 || t.find_first_not_of("01") != std::string::npos)
+                return "tridx must be 4 binary digits, as in the .idx (\"1000\": the first colour is transparent)";
+            for (int i = 0; i < 4; i++)
+                if (t[i] == '1') tridx |= 1 << i;
+        } else {
+            tridx = vsf->m_tridx;
+        }
+        vsf->m_fCustomPal = true;
+        vsf->SetCustomPal(pal, tridx);
+    }
+
+    vsf->m_img.Invalidate();
+    m_cachedStart = m_cachedStop = 0;
+    return std::string();
+}
+
 bool SubtitleSource::OpenVfr(const std::wstring& path)
 {
     try {
@@ -117,6 +251,7 @@ const MemSubPic* SubtitleSource::Render(REFERENCE_TIME rt, int type, int w, int 
 
 const MemSubPic* SubtitleSource::RenderUnguarded(REFERENCE_TIME rt, int type, int w, int h)
 {
+    if (m_vobsub) return RenderVobSub(rt - m_vobsubDelay, type, w, h);
     if (!m_rts) return nullptr;
 
     // CMemSubPicAllocator: one subpicture, typed after the first frame.
@@ -135,6 +270,27 @@ const MemSubPic* SubtitleSource::RenderUnguarded(REFERENCE_TIME rt, int type, in
     SubPicDesc& spd = m_subpic->Lock();
     CRect r(0, 0, 0, 0);
     m_rts->Render(spd, (start + stop) / 2, kQueueFps, r);
+    m_subpic->Unlock(r);
+    m_cachedStart = start;
+    m_cachedStop = stop;
+    return m_subpic.get();
+}
+
+/* A VobSub picture is not animated: upstream's queue rendered it once for
+ * its whole [start, stop) and reused it across that interval. */
+const MemSubPic* SubtitleSource::RenderVobSub(REFERENCE_TIME rt, int type, int w, int h)
+{
+    if (!m_subpic)
+        m_subpic.reset(new MemSubPic(w, h, type, m_matrix, m_range));
+
+    if (m_cachedStart <= rt && rt < m_cachedStop) return m_subpic.get();
+
+    REFERENCE_TIME start = 0, stop = 0;
+    if (!m_vobsub->GetInterval(rt, start, stop) || rt < start) return nullptr;
+
+    SubPicDesc& spd = m_subpic->Lock();
+    RECT r = { 0, 0, 0, 0 };
+    m_vobsub->Render(spd, (start + stop) / 2, r);
     m_subpic->Unlock(r);
     m_cachedStart = start;
     m_cachedStop = stop;

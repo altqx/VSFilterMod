@@ -157,6 +157,8 @@ vsfm_src = files(
     'src/subtitles/STS.cpp',
     'src/subtitles/Rasterizer.cpp',
     'src/subtitles/TextFile.cpp',
+    'src/subtitles/VobSubFile.cpp',
+    'src/subtitles/VobSubImage.cpp',
 ) + font_src
 
 # The version lives in the project() call above and nowhere else: it is
@@ -342,6 +344,11 @@ if get_option('tests')
     if get_option('vapoursynth')
         py_vs = find_program('python3', 'python', required : false)
         if py_vs.found()
+            test('vobsub', py_vs,
+                 args : [files('tests/vobsub/run.py'), csri_lib.full_path(),
+                         meson.current_build_dir() / 'vobsub'],
+                 depends : [csri_lib],
+                 timeout : 120)
             test('vapoursynth', py_vs,
                  args : [files('tests/vsplugin/run.py'),
                          '--plugin', csri_lib.full_path(),

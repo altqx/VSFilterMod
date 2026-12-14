@@ -235,6 +235,25 @@ AVS_Value Error(AVS_ScriptEnvironment* env, const std::string& msg)
     return avs_new_value_error(g_avs.save_string(env, msg.c_str(), (int)msg.size()));
 }
 
+/* Wraps a filter whose source is open. Consumes nothing; the caller releases
+ * `child`. */
+AVS_Value MakeFilter(AVS_ScriptEnvironment* env, AVS_Value child, std::unique_ptr<TextSubFilter> f,
+                     const char* name)
+{
+    AVS_FilterInfo* fi = nullptr;
+    AVS_Clip* clip = g_avs.new_c_filter(env, &fi, child, 1);
+    if (!clip || !fi) return Error(env, std::string(name) + ": cannot create filter");
+
+    fi->user_data = f.release();
+    fi->get_frame = GetFrame;
+    fi->free_filter = FreeFilter;
+
+    AVS_Value ret;
+    g_avs.set_to_clip(&ret, clip);
+    g_avs.release_clip(clip);
+    return ret;
+}
+
 /* Builds the filter on `child`. Consumes nothing; the caller releases `child`. */
 AVS_Value MakeTextSub(AVS_ScriptEnvironment* env, AVS_Value child, const char* fn,
                       int charset, float fps, const char* vfrPath, const char* name)
@@ -248,18 +267,58 @@ AVS_Value MakeTextSub(AVS_ScriptEnvironment* env, AVS_Value child, const char* f
     if (!f->source.Open(vsfm::ScriptPath(fn, false), charset))
         return Error(env, std::string(name) + ": Can't open \"" + fn + "\"");
 
-    AVS_FilterInfo* fi = nullptr;
-    AVS_Clip* clip = g_avs.new_c_filter(env, &fi, child, 1);
-    if (!clip || !fi) return Error(env, std::string(name) + ": cannot create filter");
+    return MakeFilter(env, child, std::move(f), name);
+}
 
-    fi->user_data = f.release();
-    fi->get_frame = GetFrame;
-    fi->free_filter = FreeFilter;
+// VobSub(clip, [file]s, [track]i, [delay]i, [forced]b, [colors]s, [tridx]s, [palette]s,
+//        [x]i, [y]i, [scale_x]i, [scale_y]i, [alpha]i, [align]s)
+AVS_Value VobSubCreateUnguarded(AVS_ScriptEnvironment* env, AVS_Value args, void*)
+{
+    const char* name = "VobSub";
+    AVS_Value file = avs_array_elt(args, 1);
+    if (!avs_defined(file))
+        return Error(env, std::string(name) + ": You must specify a subtitle file to use");
 
-    AVS_Value ret;
-    g_avs.set_to_clip(&ret, clip);
-    g_avs.release_clip(clip);
-    return ret;
+    vsfm::VobSubOptions o;
+    auto getInt = [&](int i, bool& has, int& value) {
+        AVS_Value v = avs_array_elt(args, i);
+        if (avs_defined(v)) { has = true; value = avs_as_int(v); }
+    };
+    auto getStr = [&](int i, std::string& value) {
+        AVS_Value v = avs_array_elt(args, i);
+        if (avs_defined(v)) value = avs_as_string(v);
+    };
+    getInt(2, o.hasTrack, o.track);
+    getInt(3, o.hasDelay, o.delay);
+    AVS_Value forced = avs_array_elt(args, 4);
+    if (avs_defined(forced)) { o.hasForced = true; o.forced = !!avs_as_bool(forced); }
+    getStr(5, o.colors);
+    getStr(6, o.tridx);
+    getStr(7, o.palette);
+    getInt(8, o.hasX, o.x);
+    getInt(9, o.hasY, o.y);
+    getInt(10, o.hasScaleX, o.scaleX);
+    getInt(11, o.hasScaleY, o.scaleY);
+    getInt(12, o.hasAlpha, o.alpha);
+    getStr(13, o.align);
+
+    std::unique_ptr<TextSubFilter> f(new TextSubFilter());
+    const char* fn = avs_as_string(file);
+    if (!f->source.OpenVobSub(vsfm::ScriptPath(fn, false)))
+        return Error(env, std::string(name) + ": Can't open \"" + fn + "\"");
+    const std::string problem = f->source.ConfigureVobSub(o);
+    if (!problem.empty()) return Error(env, std::string(name) + ": " + problem);
+
+    return MakeFilter(env, avs_array_elt(args, 0), std::move(f), name);
+}
+
+AVS_Value AVSC_CC VobSubCreate(AVS_ScriptEnvironment* env, AVS_Value args, void* user_data)
+{
+    try {
+        return VobSubCreateUnguarded(env, args, user_data);
+    } catch (...) {
+        return Error(env, "VobSub: out of memory");
+    }
 }
 
 // TextSubMod(clip, [file]s, [charset]i, [fps]f, [vfr]s)
@@ -377,7 +436,12 @@ const char* PluginInit(AVS_ScriptEnvironment* env)
     g_avs.add_function(env, "TextSubSwapUV", "b", SwapUV, nullptr);
     g_avs.add_function(env, "MaskSub", maskArgs, MaskSubCreate, (void*)kMaskSub);
 
-    return "VSFilterMod " VSFM_VERSION " (cross-platform) -- TextSubMod, MaskSubMod";
+    g_avs.add_function(env, "VobSub",
+                       "c[file]s[track]i[delay]i[forced]b[colors]s[tridx]s[palette]s"
+                       "[x]i[y]i[scale_x]i[scale_y]i[alpha]i[align]s",
+                       VobSubCreate, nullptr);
+
+    return "VSFilterMod " VSFM_VERSION " (cross-platform) -- TextSubMod, MaskSubMod, VobSub";
 }
 
 } // namespace
