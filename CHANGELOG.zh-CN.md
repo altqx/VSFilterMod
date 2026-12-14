@@ -2,6 +2,44 @@
 
 [English](CHANGELOG.md) | **简体中文**
 
+## 1.4.0-hikari.1
+
+HikariSub 使用的 altqx 分支：基于 cgyihai 的跨平台 1.4.0，带回旧 Windows 分支的修复、
+VobSub，以及若干 CSRI 扩展。
+
+### 未包含：DirectShow 滤镜
+
+本版本不含 DirectShow 滤镜。以 DirectShow 滤镜方式加载 VSFilterMod 的播放器
+（MPC-HC、MPC-BE、PotPlayer）请继续使用
+[r5.3.1-hikari.2](https://github.com/altqx/VSFilterMod/releases/tag/r5.3.1-hikari.2)，
+直到它回归（[altqx/hikari#2348](https://github.com/altqx/hikari/issues/2348)）。
+
+### 渲染
+
+- 读取带反斜杠路径之后的 `\$img` 偏移（Masaiki#3）。
+- `\$img` 按文件名查找 `[Graphics]` 中附带的图片，不论路径与大小写（Masaiki#4）；
+  在 POSIX 上相对路径同样以脚本所在目录为基准。
+- 接近 2^31 的 `\1img` 偏移不再使渲染器卡死。
+- `\$img` 载入的图片随字幕一同释放。
+
+### CSRI
+
+- `CSRI_F_BGRA` 帧以直通 alpha 叠加到帧原有内容上，而不再是 VSFilter 内部的反转 alpha。
+- HikariSub 扩展（按名称查找，不影响其他宿主）：`vsfm_hikari_abi`、
+  `vsfm_render_native`（原生表面加绘制矩形，时间为整数毫秒）与
+  `vsfm_add_memory_font`（相同字体字节只注册一次）。
+
+### VobSub
+
+- `VobSub` 在所有平台的 AviSynth+ 与 VapourSynth 中回归，支持轨道、延迟、强制字幕、
+  颜色、调色板、位置、缩放、透明度与对齐选项（Masaiki#6）。`.idx`/`.sub` 读取带边界检查。
+
+### 测试
+
+- `render-consistency` 同时检查 HikariSub 的旧版截图脚本，保证 Linux、Windows 与
+  macOS 的输出逐字节一致。
+- `csri-cases` 在所有平台运行 CSRI 渲染用例。
+
 ## 1.4.0
 
 ### CSRI

@@ -1,5 +1,5 @@
 project('vsfiltermod', 'c', 'cpp',
-    version : '1.4.0',
+    version : '1.4.0-hikari.1',
     license : 'GPL-2.0-or-later',
     meson_version : '>=0.59.0',
     default_options : [
@@ -161,7 +161,7 @@ vsfm_src = files(
 
 # The version lives in the project() call above and nowhere else: it is
 # configured into vsfm_version.h (and, on Windows, the file properties).
-version_parts = meson.project_version().split('.')
+version_parts = meson.project_version().split('-')[0].split('.')
 version_conf = configuration_data()
 version_conf.set('VERSION', meson.project_version())
 version_conf.set('MAJOR', version_parts[0])
