@@ -1434,10 +1434,15 @@ bool CSimpleTextSubtitle::AddAttachedImage(CString name, const BYTE* data, size_
     t_temp.attached = true;
 
     // A reload or a second source of the same name replaces the image. The
-    // old pixels stay allocated: styles of rendered lines may still use them.
+    // old pixels stay allocated until the subtitle goes: styles of rendered
+    // lines may still use them.
     for(size_t k = 0; k < mod_images.GetCount(); k++)
         if(mod_images[k].attached && mod_images[k].filename.CompareNoCase(name) == 0)
-            return(mod_images[k] = t_temp, true);
+        {
+            mod_images_retired.Add(mod_images[k]);
+            mod_images[k] = t_temp;
+            return(true);
+        }
     mod_images.Add(t_temp);
     return(true);
 }
@@ -2128,6 +2133,10 @@ CSimpleTextSubtitle::CSimpleTextSubtitle()
 CSimpleTextSubtitle::~CSimpleTextSubtitle()
 {
     Empty();
+#ifdef _VSMOD
+    for(size_t k = 0; k < mod_images.GetCount(); k++) mod_images[k].freeImage();
+    for(size_t k = 0; k < mod_images_retired.GetCount(); k++) mod_images_retired[k].freeImage();
+#endif
 }
 /*
 CSimpleTextSubtitle::CSimpleTextSubtitle(CSimpleTextSubtitle& sts)
@@ -3669,7 +3678,10 @@ bool MOD_PNGIMAGE::operator == (MOD_PNGIMAGE& png)
 
 bool MOD_PNGIMAGE::processData(png_structp png_ptr, png_infop info_ptr)
 {
-    if (setjmp(png_jmpbuf(png_ptr))) return false;
+    if (setjmp(png_jmpbuf(png_ptr))) {
+        freeImage();
+        return false;
+    }
 
     png_set_sig_bytes(png_ptr, 8);
     png_read_info(png_ptr, info_ptr);

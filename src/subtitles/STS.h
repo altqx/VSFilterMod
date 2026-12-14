@@ -286,6 +286,7 @@ public:
 #ifdef _VSMOD
     CString m_resPath;
     CAtlArray<MOD_PNGIMAGE> mod_images;
+    CAtlArray<MOD_PNGIMAGE> mod_images_retired; // replaced, freed with the subtitle
 
     // index array, for fast speed
     DWORD   ind_size; // size of array
