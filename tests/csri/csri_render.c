@@ -50,7 +50,7 @@ typedef int (*request_fmt_fn)(void *, const struct csri_fmt *);
 typedef void (*render_fn)(void *, struct csri_frame *, double);
 typedef void (*close_fn)(void *);
 typedef int (*hikari_abi_fn)(void);
-typedef int (*render_native_fn)(void *, unsigned char *, ptrdiff_t, double, int *);
+typedef int (*render_native_fn)(void *, unsigned char *, ptrdiff_t, long long, int *);
 
 /* CSRI_F_BGRA's straight-alpha blend of the native surface over a frame. */
 static void lay_native_over(const unsigned char *s, unsigned char *d, size_t pixels)
@@ -133,7 +133,7 @@ int main(int argc, char **argv)
             surface[i * 4] = surface[i * 4 + 1] = surface[i * 4 + 2] = 0; surface[i * 4 + 3] = 255;
         }
         int box[4];
-        if (render_native(inst, surface, (ptrdiff_t)w * 4, t, box)) { printf("vsfm_render_native failed\n"); closei(inst); return 6; }
+        if (render_native(inst, surface, (ptrdiff_t)w * 4, (long long)(t * 1000 + 0.5), box)) { printf("vsfm_render_native failed\n"); closei(inst); return 6; }
         long outside = 0;
         for (unsigned y = 0; y < h; y++)
             for (unsigned x = 0; x < w; x++) {

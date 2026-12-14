@@ -24,6 +24,7 @@
 #include "../subtitles/RTS.h"
 #include "../font/font_engine.h"
 
+#include <cstdint>
 #include <limits>
 
 /* Visibility of the csri_* entry points. On ELF and Mach-O the build hides
@@ -400,14 +401,14 @@ CSRIAPI int vsfm_hikari_abi(void)
     return VSFM_HIKARI_ABI;
 }
 
-/* Draws the subtitles at `time` (seconds) onto `surface`, VSFilter's native
+/* Draws the subtitles at `time_ms` milliseconds onto `surface`, VSFilter's native
  * 32-bit surface at the size given to csri_request_fmt: premultiplied BGR,
  * the top byte how much of what lies below shows through (255: nothing
  * drawn). The caller keeps the surface clear (0xff000000) outside what the
  * last call drew. bbox gets the drawn rectangle as left, top, right, bottom;
  * it is empty when nothing is drawn. Returns 0, or -1 on bad arguments. */
 CSRIAPI int vsfm_render_native(csri_inst *inst, unsigned char *surface, ptrdiff_t stride,
-                               double time, int bbox[4])
+                               int64_t time_ms, int bbox[4])
 {
     if(!inst || !surface || !bbox || !inst->rts) return -1;
     bbox[0] = bbox[1] = bbox[2] = bbox[3] = 0;
@@ -424,7 +425,7 @@ CSRIAPI int vsfm_render_native(csri_inst *inst, unsigned char *surface, ptrdiff_
         spd.pitch = (int)stride;
         spd.vidrect = inst->video_rect;
         CRect drawn(0, 0, 0, 0);
-        inst->rts->Render(spd, (REFERENCE_TIME)(time * 10000000), 25.0, drawn);
+        inst->rts->Render(spd, (REFERENCE_TIME)time_ms * 10000, 25.0, drawn);
         drawn &= CRect(0, 0, spd.w, spd.h);
         if(!drawn.IsRectEmpty())
         {
