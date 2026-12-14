@@ -134,6 +134,18 @@ def alpha_checks(harness, dll, cases, out):
         for p in problems:
             print("    " + p)
         failures += bool(problems)
+    for name in OVER_CASES:
+        total += 1
+        native, report_n = render(harness, dll, cases, out, name, "native", 0x000000, 0x00)
+        over, report_a = render(harness, dll, cases, out, name, "bgra", 0x000000, 0x00)
+        problems = [r for f, r in ((native, report_n), (over, report_a)) if f is None]
+        if not problems and native[1:] != over[1:]:
+            problems.append("vsfm_render_native laid over a cleared frame is not CSRI_F_BGRA's frame")
+        label = "%s native = bgra" % name
+        print("%-34s %s" % (label, "ok" if not problems else "FAIL"))
+        for p in problems:
+            print("    " + p)
+        failures += bool(problems)
     return failures, total
 
 

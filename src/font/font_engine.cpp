@@ -28,6 +28,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <set>
 #include <cstdio>
 #include <cstdlib>
@@ -1547,13 +1548,40 @@ int FontEngine::RegisterFaces(const unsigned char* bytes, size_t len,
     return (int)entries.size();
 }
 
+namespace {
+
+/* Fonts already registered from memory, by FNV-1a of their bytes. Hosts such
+ * as HikariSub hand the same fonts over on every script change, and scripts
+ * reopened carry the same attachments again. */
+std::mutex g_memoryFontsLock;
+std::unordered_multimap<uint64_t, std::shared_ptr<FontData>> g_memoryFonts;
+
+uint64_t Fnv1a(const unsigned char* p, size_t len)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * 0x100000001b3ULL;
+    return h;
+}
+
+} // namespace
+
 bool FontEngine::AddMemoryFont(const void* data, size_t len)
 {
     if (!data || len == 0) return false;
 
+    const unsigned char* bytes = (const unsigned char*)data;
+    const uint64_t hash = Fnv1a(bytes, len);
+    std::lock_guard<std::mutex> seen(g_memoryFontsLock);
+    auto range = g_memoryFonts.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it)
+        if (it->second->bytes.size() == len && memcmp(it->second->bytes.data(), bytes, len) == 0)
+            return true;
+
     auto fd = std::make_shared<FontData>();
-    fd->bytes.assign((const unsigned char*)data, (const unsigned char*)data + len);
-    return RegisterFaces(fd->bytes.data(), fd->bytes.size(), fd, std::string()) > 0;
+    fd->bytes.assign(bytes, bytes + len);
+    if (RegisterFaces(fd->bytes.data(), fd->bytes.size(), fd, std::string()) <= 0) return false;
+    g_memoryFonts.emplace(hash, fd);
+    return true;
 }
 
 namespace {
@@ -1728,6 +1756,10 @@ std::wstring FontEngine::ToLower(const std::wstring& s)
 
 void FontEngine::ClearMemoryFonts()
 {
+    {
+        std::lock_guard<std::mutex> seen(g_memoryFontsLock);
+        g_memoryFonts.clear();
+    }
     std::lock_guard<std::mutex> g(m_impl->lock);
     m_impl->memoryFamilies.clear();
     m_impl->memoryFullNames.clear();
