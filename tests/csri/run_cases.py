@@ -3,7 +3,8 @@
     python run_cases.py <csri_render command> <renderer.dll> <cases-dir> <out-dir>
 
 <csri_render command> is the harness, e.g. "csri_render.exe" or
-"wine csri_render.exe". Every frame is written to <out-dir>/<case>.ppm.
+"wine csri_render.exe". The cases are made with make_cases.py when
+<cases-dir> has none. Every frame is written to <out-dir>/<case>.ppm.
 Exit status 1 when a check fails.
 """
 import shlex
@@ -140,6 +141,8 @@ def main():
     # LoadLibrary wants backslashes on Windows: hand over resolved paths.
     harness = [str(Path(a).resolve()) if Path(a).is_file() else a for a in shlex.split(sys.argv[1])]
     dll, cases, out = str(Path(sys.argv[2]).resolve()), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve()
+    if not (cases / "text.ass").exists():
+        subprocess.run([sys.executable, str(Path(__file__).with_name("make_cases.py")), str(cases)], check=True)
     out.mkdir(parents=True, exist_ok=True)
     failures = 0
     for name, want in CASES.items():

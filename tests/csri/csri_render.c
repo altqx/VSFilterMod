@@ -12,45 +12,33 @@
  * from the background and their bounding box, so a test can assert on them
  * without an image library. Exit status: 0 rendered, 2 bad usage,
  * 3 DLL or entry points missing, 4 open failed, 5 format refused.
- *
- * It has no headers on purpose: it builds with MSVC (cl) in CI and with
- * clang + lld-link against msvcrt import libraries elsewhere.
  */
 
-#ifdef _WIN64
-typedef unsigned long long size_t;
-typedef long long ptrdiff_t_;
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+typedef HMODULE lib_handle;
+static lib_handle lib_open(const char *path)
+{
+    wchar_t wpath[1024];
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024)) return 0;
+    return LoadLibraryW(wpath);
+}
+static void *lib_sym(lib_handle h, const char *name) { return (void *)GetProcAddress(h, name); }
 #else
-typedef unsigned int size_t;
-typedef int ptrdiff_t_;
+#include <dlfcn.h>
+typedef void *lib_handle;
+static lib_handle lib_open(const char *path) { return dlopen(path, RTLD_NOW); }
+static void *lib_sym(lib_handle h, const char *name) { return dlsym(h, name); }
 #endif
-
-typedef void *HMODULE_;
-__declspec(dllimport) HMODULE_ __stdcall LoadLibraryW(const unsigned short *);
-__declspec(dllimport) void *__stdcall GetProcAddress(HMODULE_, const char *);
-__declspec(dllimport) unsigned __stdcall GetLastError(void);
-__declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned, unsigned long, const char *, int, unsigned short *, int);
-
-int printf(const char *, ...);
-void *malloc(size_t);
-void free(void *);
-double atof(const char *);
-int atoi(const char *);
-long strtol(const char *, char **, int);
-int strcmp(const char *, const char *);
-size_t strlen(const char *);
-typedef struct _iobuf FILE;
-FILE *fopen(const char *, const char *);
-size_t fwrite(const void *, size_t, size_t, FILE *);
-size_t fread(void *, size_t, size_t, FILE *);
-int fseek(FILE *, long, int);
-long ftell(FILE *);
-int fclose(FILE *);
-int fprintf(FILE *, const char *, ...);
 
 enum { CSRI_F_BGRA = 2, CSRI_F_BGR_ = 0x102 };
 struct csri_fmt { int pixfmt; unsigned width, height; };
-struct csri_frame { int pixfmt; unsigned char *planes[4]; ptrdiff_t_ strides[4]; };
+struct csri_frame { int pixfmt; unsigned char *planes[4]; ptrdiff_t strides[4]; };
 
 typedef void *(*renderer_default_fn)(void);
 typedef void *(*open_file_fn)(void *, const char *, void *);
@@ -65,16 +53,14 @@ int main(int argc, char **argv)
         printf("usage: csri_render <dll> <script> <w> <h> <time> <out.ppm> [bg RRGGBB] [file|mem] [bgr_|bgra [bg alpha]]\n");
         return 2;
     }
-    unsigned short wdll[1024];
-    if (!MultiByteToWideChar(65001, 0, argv[1], -1, wdll, 1024)) return 2;
-    HMODULE_ dll = LoadLibraryW(wdll);
-    if (!dll) { printf("LoadLibrary failed: %u\n", GetLastError()); return 3; }
-    renderer_default_fn rdef = (renderer_default_fn)GetProcAddress(dll, "csri_renderer_default");
-    open_file_fn openf = (open_file_fn)GetProcAddress(dll, "csri_open_file");
-    open_mem_fn openm = (open_mem_fn)GetProcAddress(dll, "csri_open_mem");
-    request_fmt_fn reqfmt = (request_fmt_fn)GetProcAddress(dll, "csri_request_fmt");
-    render_fn render = (render_fn)GetProcAddress(dll, "csri_render");
-    close_fn closei = (close_fn)GetProcAddress(dll, "csri_close");
+    lib_handle dll = lib_open(argv[1]);
+    if (!dll) { printf("cannot load %s\n", argv[1]); return 3; }
+    renderer_default_fn rdef = (renderer_default_fn)lib_sym(dll, "csri_renderer_default");
+    open_file_fn openf = (open_file_fn)lib_sym(dll, "csri_open_file");
+    open_mem_fn openm = (open_mem_fn)lib_sym(dll, "csri_open_mem");
+    request_fmt_fn reqfmt = (request_fmt_fn)lib_sym(dll, "csri_request_fmt");
+    render_fn render = (render_fn)lib_sym(dll, "csri_render");
+    close_fn closei = (close_fn)lib_sym(dll, "csri_close");
     if (!rdef || !openf || !openm || !reqfmt || !render || !closei) { printf("missing CSRI entry points\n"); return 3; }
 
     unsigned w = (unsigned)atoi(argv[3]), h = (unsigned)atoi(argv[4]);
@@ -90,9 +76,9 @@ int main(int argc, char **argv)
     if (use_mem) {
         FILE *f = fopen(argv[2], "rb");
         if (!f) { printf("cannot read %s\n", argv[2]); return 4; }
-        fseek(f, 0, 2);
+        fseek(f, 0, SEEK_END);
         long n = ftell(f);
-        fseek(f, 0, 0);
+        fseek(f, 0, SEEK_SET);
         char *buf = (char *)malloc((size_t)n + 1);
         fread(buf, 1, (size_t)n, f);
         fclose(f);
@@ -114,7 +100,7 @@ int main(int argc, char **argv)
     struct csri_frame fr;
     fr.pixfmt = pixfmt;
     fr.planes[0] = px; fr.planes[1] = fr.planes[2] = fr.planes[3] = 0;
-    fr.strides[0] = (ptrdiff_t_)w * 4; fr.strides[1] = fr.strides[2] = fr.strides[3] = 0;
+    fr.strides[0] = (ptrdiff_t)w * 4; fr.strides[1] = fr.strides[2] = fr.strides[3] = 0;
     render(inst, &fr, t);
     closei(inst);
 

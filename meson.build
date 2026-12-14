@@ -268,6 +268,20 @@ if get_option('tests')
          args : [csri_lib.full_path()],
          depends : [csri_lib])
 
+    csri_render = executable('csri_render',
+        files('tests/csri/csri_render.c'),
+        dependencies : host_system == 'windows' ? [] : [cxx.find_library('dl', required : false)],
+        build_by_default : false)
+
+    py_csri = find_program('python3', 'python', required : false)
+    if py_csri.found()
+        test('csri-cases', py_csri,
+             args : [files('tests/csri/run_cases.py'), csri_render.full_path(), csri_lib.full_path(),
+                     meson.current_build_dir() / 'csri-cases', meson.current_build_dir() / 'csri-frames'],
+             depends : [csri_lib, csri_render],
+             timeout : 300)
+    endif
+
     det_float_test = executable('det_float_test',
         files('tests/det_float_test.cpp', 'src/compat/det_float.cpp',
               'src/compat/det_math.cpp'),
