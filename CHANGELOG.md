@@ -2,6 +2,48 @@
 
 **English** | [简体中文](CHANGELOG.zh-CN.md)
 
+## 1.4.0-hikari.1
+
+The altqx fork for HikariSub: cgyihai's cross-platform 1.4.0 with the fixes
+the old Windows-only fork carried, VobSub back, and a few CSRI extensions.
+
+### Not included: the DirectShow filter
+
+This release has no DirectShow filter. Players that load VSFilterMod as a
+DirectShow filter (MPC-HC, MPC-BE, PotPlayer) should keep
+[r5.3.1-hikari.2](https://github.com/altqx/VSFilterMod/releases/tag/r5.3.1-hikari.2)
+until it returns ([altqx/hikari#2348](https://github.com/altqx/hikari/issues/2348)).
+
+### Rendering
+
+- `\$img` offsets after a path with backslashes are read (Masaiki#3).
+- `\$img` finds images attached in `[Graphics]` by file name, whatever the
+  path and case (Masaiki#4); relative paths resolve against the script's
+  folder on POSIX too.
+- `\1img` offsets near 2^31 no longer hang the renderer.
+- Pictures loaded by `\$img` are freed with their subtitle.
+
+### CSRI
+
+- `CSRI_F_BGRA` frames get straight alpha laid over what the frame holds,
+  instead of the inverted alpha VSFilter draws with.
+- HikariSub extensions, looked up by name so other hosts are unaffected:
+  `vsfm_hikari_abi`, `vsfm_render_native` (native surface plus the drawn
+  rectangle, time in whole milliseconds) and `vsfm_add_memory_font`
+  (the same font bytes are registered once).
+
+### VobSub
+
+- `VobSub` is back on every platform for AviSynth+ and VapourSynth, with
+  track, delay, forced, colors, palette, position, scale, alpha and
+  alignment options (Masaiki#6). The `.idx`/`.sub` reader is bounds-checked.
+
+### Tests
+
+- `render-consistency` also checks HikariSub's legacy-capture scripts, so
+  Linux, Windows and macOS stay byte-identical on them.
+- `csri-cases` runs the CSRI render cases on every platform.
+
 ## 1.4.0
 
 ### CSRI
