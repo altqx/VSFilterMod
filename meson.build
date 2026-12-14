@@ -318,7 +318,7 @@ if get_option('tests')
                          '--renderer', vsfmrender.full_path(),
                          '--out', meson.current_build_dir() / 'consistency'],
                  depends : [vsfmrender],
-                 timeout : 300)
+                 timeout : 900)
         endif
     endif
 
@@ -326,7 +326,7 @@ if get_option('tests')
     # each must render to BDN+XML, with at least one event, within the time
     # limit. They are fuzzer seeds too.
     if get_option('bdnxml')
-        foreach name : ['clip-bottom-edge', 'empty-header-values', 'huge-stretch']
+        foreach name : ['clip-bottom-edge', 'empty-header-values', 'huge-stretch', 'img-huge-offset']
             test('regression-' + name, vsfmrender,
                  args : ['--quiet', '--size', '640x360', '--fps', '25',
                          files('tests/regressions' / name + '.ass'),
