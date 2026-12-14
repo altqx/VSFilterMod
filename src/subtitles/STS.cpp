@@ -3881,11 +3881,10 @@ void MOD_GRADIENT::clear()
 DWORD MOD_GRADIENT::getmixcolor(int tx, int ty, int i) // too slow T.T
 {
     DWORD colorb = 0;
-    tx += xoffset;
     // gradient
     if(mode[i] == 1)
     {
-        double x = (double)tx / (double)width;
+        double x = ((double)tx + xoffset) / (double)width;
         double y = (double)ty / (double)height;
         for(int j = 0; j < 3; j++)
         {
@@ -3904,14 +3903,15 @@ DWORD MOD_GRADIENT::getmixcolor(int tx, int ty, int i) // too slow T.T
     // png background
     if(mode[i] == 2)
     {
-        // unwarp
-        tx += b_images[i].xoffset;
-        ty += b_images[i].yoffset;
-        ty += clipDiff;
-        while(tx > b_images[i].width - 1) tx -= b_images[i].width;
-        while(ty > b_images[i].height - 1) ty -= b_images[i].height;
-        while(tx < 0) tx += b_images[i].width;
-        while(ty < 0) ty += b_images[i].height;
+        /* Wrap into the picture with one modulo: the old subtract-loops ran
+         * offset / width times per pixel, for ever on \1img offsets near 2^31. */
+        const long long w = b_images[i].width, h = b_images[i].height;
+        if(w <= 0 || h <= 0)
+            return 0;
+        long long wx = ((long long)tx + xoffset + b_images[i].xoffset) % w;
+        long long wy = ((long long)ty + b_images[i].yoffset + clipDiff) % h;
+        tx = (int)(wx < 0 ? wx + w : wx);
+        ty = (int)(wy < 0 ? wy + h : wy);
         // now tx and ty are valid array indexes
         // rows are inverted last,...,n,...,1,0
         bool nlastpixx = (tx > 0);
