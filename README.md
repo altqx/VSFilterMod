@@ -23,11 +23,11 @@ This is HikariSub's fork. It follows the cross-platform port by
 
 - `\$img(path[,xoffset,yoffset])` reads the offsets after a path written with
   backslashes, also inside `\t`
-  ([#3](https://github.com/altqx/VSFilterMod/issues/3)), and finds a relative
+  ([Masaiki#3](https://github.com/Masaiki/VSFilterMod/issues/3)), and finds a relative
   path next to the script on every platform.
 - Images attached to the script (`[Graphics]`) are found by file name without
   case, also when the tag names a path
-  ([#4](https://github.com/altqx/VSFilterMod/issues/4)).
+  ([Masaiki#4](https://github.com/Masaiki/VSFilterMod/issues/4)).
 - CSRI `CSRI_F_BGRA` frames are drawn with straight alpha, 255 opaque, laid
   over the frame's own alpha, as asa draws them.
 
