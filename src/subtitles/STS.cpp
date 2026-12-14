@@ -1369,7 +1369,7 @@ static bool LoadUUEFont(CTextFile* file)
         if(s.IsEmpty()) break;
         if(IsSectionHeader(s))
         {
-            file->Seek(pos, CFile::begin);
+            file->Seek(pos, CTextFile::begin);
             break;
         }
         if(s.Find(_T("fontname:")) == 0)
@@ -1465,12 +1465,16 @@ bool CSimpleTextSubtitle::FindModImage(const CString& name, const CString& dir, 
         if(mod_images[k].attached && mod_images[k].filename.CompareNoCase(base) == 0)
             return(img = mod_images[k], true);
 
+    CString diskName = name;
+#if !defined(_WIN32)
+    diskName.Replace('\\', '/');
+#endif
     for(size_t k = 0; k < mod_images.GetCount(); k++)
-        if(!mod_images[k].attached && (mod_images[k].filename == name || mod_images[k].filename == dir + name))
+        if(!mod_images[k].attached && (mod_images[k].filename == diskName || mod_images[k].filename == dir + diskName))
             return(img = mod_images[k], true);
 
     MOD_PNGIMAGE t_temp;
-    if(t_temp.initImage(name) || t_temp.initImage(dir + name)) // absolute path or default directory, then path + relative path
+    if(t_temp.initImage(diskName) || t_temp.initImage(dir + diskName))
     {
         mod_images.Add(t_temp);
         img = t_temp;
@@ -1489,7 +1493,7 @@ bool CSimpleTextSubtitle::LoadUUEFile(CTextFile* file, CString m_fn)
         if(s.IsEmpty()) break;
         if(IsSectionHeader(s))
         {
-            file->Seek(pos, CFile::begin);
+            file->Seek(pos, CTextFile::begin);
             break;
         }
         // next file

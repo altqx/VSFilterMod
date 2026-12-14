@@ -1974,7 +1974,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
             {
                 if(!fAnimate)
                 {
-                    CString fpath = !m_resPath.IsEmpty() ? m_resPath : m_path.Left(m_path.ReverseFind('\\') + 1);
+                    CString fpath = !m_resPath.IsEmpty() ? m_resPath : m_path.Left(std::max(m_path.ReverseFind('\\'), m_path.ReverseFind('/')) + 1);
 
                     MOD_PNGIMAGE found;
                     if(FindModImage(params[0], fpath, found))

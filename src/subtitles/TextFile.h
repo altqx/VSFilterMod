@@ -78,6 +78,7 @@ class CTextFile : protected CByteStream
 {
 public:
     typedef enum {ASCII, UTF8, LE16, BE16, ANSI} enc;
+    using CByteStream::begin;
 
 private:
     enc m_encoding, m_defaultencoding;
