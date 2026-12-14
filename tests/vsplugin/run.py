@@ -219,6 +219,10 @@ def main():
     for e, g in zip(expected, manifest):
         if e != g:
             print("FAIL: expected %s\n      got      %s" % (e, g))
+    for e in expected[len(manifest):]:
+        print("FAIL: missing  %s" % e)
+    for g in manifest[len(expected):]:
+        print("FAIL: new      %s (run with --update)" % g)
     return 1
 
 

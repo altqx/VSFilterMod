@@ -138,8 +138,13 @@ def alpha_checks(harness, dll, cases, out):
 
 
 def main():
-    # LoadLibrary wants backslashes on Windows: hand over resolved paths.
-    harness = [str(Path(a).resolve()) if Path(a).is_file() else a for a in shlex.split(sys.argv[1])]
+    # LoadLibrary wants backslashes on Windows: hand over resolved paths. A
+    # harness that is one existing file is taken whole, since shlex would eat
+    # a Windows path's backslashes.
+    if Path(sys.argv[1]).is_file():
+        harness = [str(Path(sys.argv[1]).resolve())]
+    else:
+        harness = [str(Path(a).resolve()) if Path(a).is_file() else a for a in shlex.split(sys.argv[1])]
     dll, cases, out = str(Path(sys.argv[2]).resolve()), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve()
     if not (cases / "text.ass").exists():
         subprocess.run([sys.executable, str(Path(__file__).with_name("make_cases.py")), str(cases)], check=True)

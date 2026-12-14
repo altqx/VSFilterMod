@@ -141,21 +141,11 @@ int main(int argc, char **argv)
     fwrite(rgb, 1, (size_t)w * h, out);
     fclose(out);
     free(apath);
+    free(rgb);
+    free(px);
     if (changed)
         printf("changed=%ld bbox=%u,%u-%u,%u\n", changed, x0, y0, x1, y1);
     else
         printf("changed=0\n");
     return 0;
 }
-
-#ifdef CSRI_RENDER_NOCRT
-int __getmainargs(int *, char ***, char ***, int, void *);
-void exit(int);
-int _fltused = 1;
-void mainCRTStartup(void)
-{
-    int argc; char **argv, **envp; int si = 0;
-    __getmainargs(&argc, &argv, &envp, 0, &si);
-    exit(main(argc, argv));
-}
-#endif
