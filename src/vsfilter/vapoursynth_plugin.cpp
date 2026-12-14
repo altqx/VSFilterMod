@@ -38,6 +38,8 @@
 
 #include "vapoursynth/VapourSynth4.h"
 
+#include <algorithm>
+#include <climits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -133,6 +135,38 @@ void VS_CC TextSubFree(void* instanceData, VSCore* core, const VSAPI* vsapi)
     delete d;
 }
 
+vsfm::VobSubOptions VobSubOptionsFromMap(const VSMap* in, const VSAPI* vsapi)
+{
+    vsfm::VobSubOptions o;
+    int err = 0;
+    auto getInt = [&](const char* key, bool& has, int& value) {
+        const int64_t v = vsapi->mapGetInt(in, key, 0, &err);
+        if (!err) {
+            has = true;
+            value = (int)std::max<int64_t>(INT_MIN, std::min<int64_t>(INT_MAX, v));
+        }
+    };
+    auto getStr = [&](const char* key, std::string& value) {
+        const char* v = vsapi->mapGetData(in, key, 0, &err);
+        if (!err && v) value = v;
+    };
+    int forced = 0;
+    getInt("track", o.hasTrack, o.track);
+    getInt("delay", o.hasDelay, o.delay);
+    getInt("forced", o.hasForced, forced);
+    o.forced = forced != 0;
+    getStr("colors", o.colors);
+    getStr("tridx", o.tridx);
+    getStr("palette", o.palette);
+    getInt("x", o.hasX, o.x);
+    getInt("y", o.hasY, o.y);
+    getInt("scale_x", o.hasScaleX, o.scaleX);
+    getInt("scale_y", o.hasScaleY, o.scaleY);
+    getInt("alpha", o.hasAlpha, o.alpha);
+    getStr("align", o.align);
+    return o;
+}
+
 /* Which layout a clip is drawn in, or an empty string naming why none. */
 std::string ChooseLayout(const VSVideoInfo& vi, Layout* layout, int* subpicType)
 {
@@ -207,8 +241,14 @@ void TextSubCreateUnguarded(const VSMap* in, VSMap* out, void* userData, VSCore*
      * blended whole here. Read it so that it is not reported as unknown. */
     (void)vsapi->mapGetInt(in, "accurate", 0, &err);
 
-    if (!d->source.Open(vsfm::ScriptPath(file, true), (int)charset))
+    if (name == "VobSub") {
+        if (!d->source.OpenVobSub(vsfm::ScriptPath(file, true)))
+            return fail(std::string("can't open \"") + file + "\"");
+        const std::string problem = d->source.ConfigureVobSub(VobSubOptionsFromMap(in, vsapi));
+        if (!problem.empty()) return fail(problem);
+    } else if (!d->source.Open(vsfm::ScriptPath(file, true), (int)charset)) {
         return fail(std::string("can't open \"") + file + "\"");
+    }
 
     VSFilterDependency deps[] = { { d->node, rpStrictSpatial } };
     TextSubData* data = d.release();
@@ -243,4 +283,22 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                              "accurate:int:opt;",
                              "clip:vnode;",
                              TextSubCreate, const_cast<char*>("TextSubMod"), plugin);
+    vspapi->registerFunction("VobSub",
+                             "clip:vnode;"
+                             "file:data;"
+                             "accurate:int:opt;"
+                             "track:int:opt;"
+                             "delay:int:opt;"
+                             "forced:int:opt;"
+                             "colors:data:opt;"
+                             "tridx:data:opt;"
+                             "palette:data:opt;"
+                             "x:int:opt;"
+                             "y:int:opt;"
+                             "scale_x:int:opt;"
+                             "scale_y:int:opt;"
+                             "alpha:int:opt;"
+                             "align:data:opt;",
+                             "clip:vnode;",
+                             TextSubCreate, const_cast<char*>("VobSub"), plugin);
 }

@@ -56,6 +56,11 @@ typedef char                CHAR;
 typedef void*               HANDLE;
 typedef DWORD               COLORREF;
 
+typedef struct tagRGBQUAD
+{
+    BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved;
+} RGBQUAD;
+
 typedef char*               LPSTR;
 typedef const char*         LPCSTR;
 typedef wchar_t*            LPWSTR;

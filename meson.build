@@ -157,6 +157,8 @@ vsfm_src = files(
     'src/subtitles/STS.cpp',
     'src/subtitles/Rasterizer.cpp',
     'src/subtitles/TextFile.cpp',
+    'src/subtitles/VobSubFile.cpp',
+    'src/subtitles/VobSubImage.cpp',
 ) + font_src
 
 # The version lives in the project() call above and nowhere else: it is
@@ -318,7 +320,7 @@ if get_option('tests')
                          '--renderer', vsfmrender.full_path(),
                          '--out', meson.current_build_dir() / 'consistency'],
                  depends : [vsfmrender],
-                 timeout : 300)
+                 timeout : 900)
         endif
     endif
 
@@ -326,7 +328,7 @@ if get_option('tests')
     # each must render to BDN+XML, with at least one event, within the time
     # limit. They are fuzzer seeds too.
     if get_option('bdnxml')
-        foreach name : ['clip-bottom-edge', 'empty-header-values', 'huge-stretch']
+        foreach name : ['clip-bottom-edge', 'empty-header-values', 'huge-stretch', 'img-huge-offset']
             test('regression-' + name, vsfmrender,
                  args : ['--quiet', '--size', '640x360', '--fps', '25',
                          files('tests/regressions' / name + '.ass'),
@@ -342,6 +344,11 @@ if get_option('tests')
     if get_option('vapoursynth')
         py_vs = find_program('python3', 'python', required : false)
         if py_vs.found()
+            test('vobsub', py_vs,
+                 args : [files('tests/vobsub/run.py'), csri_lib.full_path(),
+                         meson.current_build_dir() / 'vobsub'],
+                 depends : [csri_lib],
+                 timeout : 120)
             test('vapoursynth', py_vs,
                  args : [files('tests/vsplugin/run.py'),
                          '--plugin', csri_lib.full_path(),

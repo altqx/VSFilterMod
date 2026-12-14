@@ -30,6 +30,23 @@ This is HikariSub's fork. It follows the cross-platform port by
   ([Masaiki#4](https://github.com/Masaiki/VSFilterMod/issues/4)).
 - CSRI `CSRI_F_BGRA` frames are drawn with straight alpha, 255 opaque, laid
   over the frame's own alpha, as asa draws them.
+- VobSub (`.idx` + `.sub`) renders on every platform, and scripts can override
+  the `.idx` settings ([Masaiki#6](https://github.com/Masaiki/VSFilterMod/issues/6)):
+
+      VobSub(clip, string file, int "track", int "delay", bool "forced", string "colors",
+             string "tridx", string "palette", int "x", int "y", int "scale_x", int "scale_y",
+             int "alpha", string "align")
+      vsfm.VobSub(clip, file[, track, delay, forced, colors, tridx, palette, x, y,
+                  scale_x, scale_y, alpha, align])
+
+  An option left out keeps the `.idx` value. `track` is the language index of
+  the `.idx`; `delay` in ms (positive shows the subtitles later); `forced`
+  shows only forced subtitles; `colors` is four `RRGGBB` for background,
+  pattern, emphasis 1 and 2 and turns custom colours on, with `tridx` naming
+  the transparent ones as the `.idx` does (`"1000"`); `palette` is sixteen
+  `RRGGBB` replacing the `.idx` palette; `x`, `y` is the position in the
+  `.idx` `size`; `scale_x`, `scale_y` and `alpha` are in %; `align` is `"off"`
+  or `"<left|center|right> <top|center|bottom>"` around `x`, `y`.
 
 ## Contents
 
@@ -248,9 +265,10 @@ fonts (and a `--fontdir` folder) before the platform's own fallback, so it
 comes out the same on every machine.
 
 **DirectShow is gone.** The DirectShow filter, its property pages, the
-VobSub/DVB/HDMV/CC/USF/SSF/RealText parsers and the DirectX subpicture
-backends were removed; none is reachable from Aegisub, AviSynth or BDN+XML
-output. `VobSub()` is not carried over, in AviSynth or VapourSynth.
+DVB/HDMV/CC/USF/SSF/RealText parsers and the DirectX subpicture backends
+were removed; none is reachable from Aegisub, AviSynth or BDN+XML output.
+VobSub stays, as `VobSub()` in AviSynth and `vsfm.VobSub` in VapourSynth
+(below); `.sub` files packed in RAR archives are not read.
 
 **The VapourSynth plugin targets API 4** (upstream's used the retired API 3)
 and blends high bit depths properly instead of splitting samples in two.

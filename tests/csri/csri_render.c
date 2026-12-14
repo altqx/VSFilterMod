@@ -3,15 +3,18 @@
  * (VSFilterMod.dll) and write it as a binary PPM.
  *
  *   csri_render <renderer.dll> <script> <width> <height> <time-seconds> <out.ppm>
- *               [background RRGGBB] [file|mem] [bgr_|bgra [background alpha]]
+ *               [background RRGGBB] [file|mem] [bgr_|bgra|native [background alpha]]
  *
  * The frame starts as the background colour and alpha; the renderer draws on
  * it in CSRI_F_BGR_ ("RGB32") or CSRI_F_BGRA. The colour goes to out.ppm and
  * the fourth byte of every pixel (alpha, or BGR_'s padding) to out.ppm with
  * ".alpha.pgm" in place of ".ppm". The program prints how many pixels differ
  * from the background and their bounding box, so a test can assert on them
- * without an image library. Exit status: 0 rendered, 2 bad usage,
- * 3 DLL or entry points missing, 4 open failed, 5 format refused.
+ * without an image library. "native" draws through vsfm_render_native on a
+ * cleared native surface and lays that over the frame as CSRI_F_BGRA does.
+ * Exit status: 0 rendered, 2 bad usage, 3 DLL or entry points missing,
+ * 4 open failed, 5 format refused, 6 vsfm_render_native drew outside the
+ * bbox it returned or failed.
  */
 
 #include <stddef.h>
@@ -46,6 +49,25 @@ typedef void *(*open_mem_fn)(void *, const void *, size_t, void *);
 typedef int (*request_fmt_fn)(void *, const struct csri_fmt *);
 typedef void (*render_fn)(void *, struct csri_frame *, double);
 typedef void (*close_fn)(void *);
+typedef int (*hikari_abi_fn)(void);
+typedef int (*render_native_fn)(void *, unsigned char *, ptrdiff_t, long long, int *);
+
+/* CSRI_F_BGRA's straight-alpha blend of the native surface over a frame. */
+static void lay_native_over(const unsigned char *s, unsigned char *d, size_t pixels)
+{
+    for (size_t i = 0; i < pixels; i++, s += 4, d += 4) {
+        unsigned through = s[3];
+        if (through == 255 && !s[0] && !s[1] && !s[2]) continue;
+        unsigned below = (d[3] * through + 127) / 255;
+        unsigned alpha = (255 - through) + below;
+        if (!alpha) continue;
+        for (int c = 0; c < 3; c++) {
+            unsigned v = (s[c] * 255u + d[c] * below + alpha / 2) / alpha;
+            d[c] = (unsigned char)(v > 255 ? 255 : v);
+        }
+        d[3] = (unsigned char)alpha;
+    }
+}
 
 int main(int argc, char **argv)
 {
@@ -67,7 +89,8 @@ int main(int argc, char **argv)
     double t = atof(argv[5]);
     unsigned long bg = argc > 7 ? (unsigned long)strtol(argv[7], 0, 16) : 0x202020;
     int use_mem = argc > 8 && !strcmp(argv[8], "mem");
-    int pixfmt = argc > 9 && !strcmp(argv[9], "bgra") ? CSRI_F_BGRA : CSRI_F_BGR_;
+    int native = argc > 9 && !strcmp(argv[9], "native");
+    int pixfmt = argc > 9 && (native || !strcmp(argv[9], "bgra")) ? CSRI_F_BGRA : CSRI_F_BGR_;
     unsigned char bga = argc > 10 ? (unsigned char)strtol(argv[10], 0, 16) : 0;
     if (!w || !h) return 2;
 
@@ -101,7 +124,30 @@ int main(int argc, char **argv)
     fr.pixfmt = pixfmt;
     fr.planes[0] = px; fr.planes[1] = fr.planes[2] = fr.planes[3] = 0;
     fr.strides[0] = (ptrdiff_t)w * 4; fr.strides[1] = fr.strides[2] = fr.strides[3] = 0;
-    render(inst, &fr, t);
+    if (native) {
+        hikari_abi_fn abi = (hikari_abi_fn)lib_sym(dll, "vsfm_hikari_abi");
+        render_native_fn render_native = (render_native_fn)lib_sym(dll, "vsfm_render_native");
+        if (!abi || !render_native || abi() < 1) { printf("missing Hikari entry points\n"); closei(inst); return 3; }
+        unsigned char *surface = (unsigned char *)malloc((size_t)w * h * 4);
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            surface[i * 4] = surface[i * 4 + 1] = surface[i * 4 + 2] = 0; surface[i * 4 + 3] = 255;
+        }
+        int box[4];
+        if (render_native(inst, surface, (ptrdiff_t)w * 4, (long long)(t * 1000 + 0.5), box)) { printf("vsfm_render_native failed\n"); closei(inst); return 6; }
+        long outside = 0;
+        for (unsigned y = 0; y < h; y++)
+            for (unsigned x = 0; x < w; x++) {
+                const unsigned char *p = surface + ((size_t)y * w + x) * 4;
+                int drawn = p[0] || p[1] || p[2] || p[3] != 255;
+                if (drawn && ((int)x < box[0] || (int)x >= box[2] || (int)y < box[1] || (int)y >= box[3])) outside++;
+            }
+        printf("native bbox=%d,%d-%d,%d outside=%ld\n", box[0], box[1], box[2], box[3], outside);
+        if (outside) { closei(inst); return 6; }
+        lay_native_over(surface, px, (size_t)w * h);
+        free(surface);
+    } else {
+        render(inst, &fr, t);
+    }
     closei(inst);
 
     /* CSRI frames are top-down. */

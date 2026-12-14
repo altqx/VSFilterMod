@@ -27,6 +27,7 @@
 
 #include "../compat/vsfm_compat.h"
 #include "../subtitles/RTS.h"
+#include "../subtitles/VobSubFile.h"
 #include "../subpic/mem_subpic.h"
 #include "vfr.h"
 
@@ -42,6 +43,24 @@ namespace vsfm {
  * Elsewhere scripts are UTF-8. */
 std::wstring ScriptPath(const char* s, bool preferUtf8);
 
+/* The settings of a VobSub .idx, for scripts to override. An unset field
+ * keeps the .idx value. */
+struct VobSubOptions
+{
+    bool hasTrack = false, hasDelay = false, hasForced = false, hasX = false, hasY = false;
+    bool hasScaleX = false, hasScaleY = false, hasAlpha = false;
+    int track = 0;      // idx language index ("id: en, index: N")
+    int delay = 0;      // ms, positive shows the subtitles later
+    bool forced = false;
+    int x = 0, y = 0;   // "org", in idx "size" pixels
+    int scaleX = 0, scaleY = 0; // %
+    int alpha = 0;      // %
+    std::string colors;  // "RRGGBB,RRGGBB,RRGGBB,RRGGBB": custom colours on
+    std::string tridx;   // "1000": which custom colours are transparent
+    std::string palette; // 16 x "RRGGBB", replacing the .idx palette
+    std::string align;   // "off", or "<left|center|right> <top|center|bottom>"
+};
+
 class SubtitleSource
 {
 public:
@@ -49,6 +68,9 @@ public:
     ~SubtitleSource();
 
     bool Open(const std::wstring& path, int charset);
+    bool OpenVobSub(const std::wstring& path);
+    /* Empty, or what is wrong with the options. */
+    std::string ConfigureVobSub(const VobSubOptions& o);
     bool OpenVfr(const std::wstring& path);
     bool HasVfr() const { return (bool)m_vfr; }
 
@@ -67,9 +89,12 @@ public:
 
 private:
     const MemSubPic* RenderUnguarded(REFERENCE_TIME rt, int type, int w, int h);
+    const MemSubPic* RenderVobSub(REFERENCE_TIME rt, int type, int w, int h);
 
     CCritSec m_rtsLock;
     std::unique_ptr<CRenderedTextSubtitle> m_rts;
+    std::unique_ptr<CVobSubFile> m_vobsub;
+    REFERENCE_TIME m_vobsubDelay = 0;
     std::unique_ptr<MemSubPic> m_subpic;
     std::unique_ptr<VFRTranslator> m_vfr;
     int m_matrix = YCC_MATRIX_AUTO;
