@@ -374,7 +374,9 @@ bool CVobSubFile::ReadIdx(CString fn, int& ver)
             int i = str.Find(buff);
             if(i >= 0)
             {
-                _stscanf(&s[i+_tcslen(buff)], _T("%d, %d (PTS: %d)"), &vobid, &cellid, &celltimestamp);
+                long long pts = 0;
+                if(_stscanf(&s[i+_tcslen(buff)], _T("%d, %d (PTS: %lld)"), &vobid, &cellid, &pts) == 3)
+                    celltimestamp = pts;
             }
 
             continue;
@@ -624,11 +626,13 @@ bool CVobSubFile::ReadIdx(CString fn, int& ver)
             }
             str = str.Mid(i + (int)_tcslen(_T("filepos:")));
 
-            if(_stscanf(str, _T("%I64x"), &sb.filepos) != 1)
+            unsigned long long filepos;
+            if(_stscanf(str, _T("%llx"), &filepos) != 1)
             {
                 fError = true;
                 continue;
             }
+            sb.filepos = (__int64)filepos;
 
             if(delay < 0 && m_langs[id].subpos.GetCount() > 0)
             {
