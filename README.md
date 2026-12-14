@@ -1,6 +1,6 @@
 # VSFilterMod — cross-platform
 
-[![CI](https://github.com/cgyihai/VSFilterMod/actions/workflows/ci.yml/badge.svg)](https://github.com/cgyihai/VSFilterMod/actions/workflows/ci.yml)
+[![CI](https://github.com/altqx/VSFilterMod/actions/workflows/ci.yml/badge.svg)](https://github.com/altqx/VSFilterMod/actions/workflows/ci.yml)
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)
 
@@ -16,6 +16,20 @@ The ASS parser and the rasterizer are VSFilterMod's own, so the whole mod tag
 set renders as it always did: `\pngimg` picture backgrounds, gradients,
 moveable vector clips, `\rnd` jitter, distort, `\frs` symbol rotation,
 Z-coordinates and vertical spacing.
+
+This is HikariSub's fork. It follows the cross-platform port by
+[cgyihai/VSFilterMod](https://github.com/cgyihai/VSFilterMod) up to its v1.4.0
+(none of the effect tags it added later) and carries these changes on top:
+
+- `\$img(path[,xoffset,yoffset])` reads the offsets after a path written with
+  backslashes, also inside `\t`
+  ([#3](https://github.com/altqx/VSFilterMod/issues/3)), and finds a relative
+  path next to the script on every platform.
+- Images attached to the script (`[Graphics]`) are found by file name without
+  case, also when the tag names a path
+  ([#4](https://github.com/altqx/VSFilterMod/issues/4)).
+- CSRI `CSRI_F_BGRA` frames are drawn with straight alpha, 255 opaque, laid
+  over the frame's own alpha, as asa draws them.
 
 ## Contents
 
@@ -51,9 +65,9 @@ Z-coordinates and vertical spacing.
 ## Downloads
 
 Every push is built by GitHub Actions on all platforms. Tagged versions are
-published on the [Releases](https://github.com/cgyihai/VSFilterMod/releases) page; builds
+published on the [Releases](https://github.com/altqx/VSFilterMod/releases) page; builds
 of any commit are under the run's *Artifacts* on the
-[Actions](https://github.com/cgyihai/VSFilterMod/actions) page.
+[Actions](https://github.com/altqx/VSFilterMod/actions) page.
 
 | Platform | Archive | Contents |
 | --- | --- | --- |
