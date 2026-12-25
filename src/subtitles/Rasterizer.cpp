@@ -23,6 +23,7 @@
 #include "../compat/simd_compat.h"
 #include <string.h>
 #include <math.h>
+#include <new>
 #include <vector>
 #include <algorithm>
 #include "Rasterizer.h"
@@ -76,8 +77,10 @@ void Rasterizer::_TrashOverlay()
 
 void Rasterizer::_ReallocEdgeBuffer(int edges)
 {
+    Edge* grown = (Edge*)realloc(mpEdgeBuffer, sizeof(Edge) * edges);
+    if (!grown) throw std::bad_alloc();
+    mpEdgeBuffer = grown;
     mEdgeHeapSize = edges;
-    mpEdgeBuffer = (Edge*)realloc(mpEdgeBuffer, sizeof(Edge) * edges);
 }
 
 void Rasterizer::_EvaluateBezier(int ptbase, bool fBSpline)
@@ -484,11 +487,36 @@ bool Rasterizer::ScanConvert()
     ScanScratch& scratch = GetScanScratch();
     mEdgeNext = 1;
     if (!scratch.edges || scratch.edgeCap < 2048) {
+        void* grown = realloc(scratch.edges, sizeof(Edge) * 2048);
+        if (!grown) return false;
+        scratch.edges = grown;
         scratch.edgeCap = 2048;
-        scratch.edges = realloc(scratch.edges, sizeof(Edge) * scratch.edgeCap);
     }
     mpEdgeBuffer = (Edge*)scratch.edges;
     mEdgeHeapSize = scratch.edgeCap;
+    scratch.edges = nullptr;
+    scratch.edgeCap = 0;
+
+    struct ScanScratchGuard {
+        Rasterizer* self;
+        ScanScratch& sc;
+        ~ScanScratchGuard() {
+            if (self->mEdgeHeapSize > 65536) {
+                free(self->mpEdgeBuffer);
+                sc.edges = nullptr;
+                sc.edgeCap = 0;
+            } else {
+                sc.edges = self->mpEdgeBuffer;
+                sc.edgeCap = self->mEdgeHeapSize;
+            }
+            self->mpEdgeBuffer = NULL;
+            self->mEdgeHeapSize = 0;
+            self->mpScanBuffer = NULL;
+            if (sc.scan.capacity() > 65536) {
+                std::vector<size_t>().swap(sc.scan);
+            }
+        }
+    } scratchGuard{ this, scratch };
 
     // Initialize scanline list.
     scratch.scan.assign((size_t)mHeight, 0);
@@ -607,22 +635,6 @@ bool Rasterizer::ScanConvert()
         }
 
         heap.clear();
-    }
-
-    // Return edge and scan buffers to thread-local scratch (shrink huge outliers).
-    if (mEdgeHeapSize > 65536) {
-        free(mpEdgeBuffer);
-        scratch.edges = nullptr;
-        scratch.edgeCap = 0;
-    } else {
-        scratch.edges = mpEdgeBuffer;
-        scratch.edgeCap = mEdgeHeapSize;
-    }
-    mpEdgeBuffer = NULL;
-    mEdgeHeapSize = 0;
-    mpScanBuffer = NULL;
-    if (scratch.scan.capacity() > 65536) {
-        std::vector<size_t>().swap(scratch.scan);
     }
 
     // All done!
@@ -1546,7 +1558,6 @@ void Rasterizer::Draw_Alpha_sp_noBody(RasterizerNfo& rnfo)
     DWORD color = rnfo.color;
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-    int gran = SwitchColumn(rnfo);
     if (!(color >> 24)) return;
 #ifdef _VSMOD
     const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
@@ -1801,7 +1812,7 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, BYTE* pAlphaMask, int x
 #ifdef _VSMOD // patch m006. moveable vector clip
     mod_vc.hfull = h;
     mod_vc.curpos = CPoint(x, y);
-    mod_vc.alphamask = pAlphaMask ? (pAlphaMask + spd.w * y + x) : NULL;
+    mod_vc.alphamask = pAlphaMask;
 #endif
 
     // fill rasterize info
@@ -1836,7 +1847,7 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, BYTE* pAlphaMask, int x
     rnfo.typ = typ;
 #else
     // The complex "vector clip mask" I think.
-    rnfo.am = pAlphaMask + spd.w * y + x;
+    rnfo.am = pAlphaMask ? (pAlphaMask + spd.w * y + x) : NULL;
 #endif
     // Every remaining line in the bitmap to be rendered...
     // Basic case of no complex clipping mask

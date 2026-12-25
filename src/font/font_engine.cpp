@@ -1249,6 +1249,10 @@ bool FontFace::AppendString(const wchar_t* str, int len, int dx, int dy, GlyphPa
                 if (form != impl->vertForms.end()) {
                     if (const CachedGlyph* vcg = impl->GetCachedGlyph(form->second))
                         drawCg = vcg;
+                    else {
+                        drawCg = impl->GetCachedGlyph(src.glyph);
+                        if (!drawCg) continue;
+                    }
                 }
                 b.sideways = true;
                 b.vertOriginY = drawCg->vertOriginY;
@@ -1355,6 +1359,7 @@ struct FontEngine::Impl
             return lowerFamily < o.lowerFamily;
         }
     };
+    static const size_t kMaxMatchCacheEntries = 512;
     std::map<MatchKey, std::pair<bool, FontMatch> > matchCache;
 
     void TouchLru(const Key& k, const std::shared_ptr<FontFace>& face)
@@ -2017,6 +2022,8 @@ std::shared_ptr<FontFace> FontEngine::OpenFontImpl(const FontDesc& desc, bool ex
         } else {
             matched = FontProvider::Get().Match(family, desc.weight, desc.italic,
                                                 desc.charSet, &match);
+            if (m_impl->matchCache.size() >= Impl::kMaxMatchCacheEntries)
+                m_impl->matchCache.clear();
             m_impl->matchCache.emplace(std::move(mk), std::make_pair(matched, match));
         }
         if (!matched) {

@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
 #include <functional>
 #include <math.h>
 #include <mutex>
@@ -224,56 +225,7 @@ void CWord::Transform(CPoint org)
     if(is_dist)
     {
         float maxx = -2147483648.0f, maxy = -2147483648.0f;
-        const bool hasShearX = m_style.fontShiftX != 0;
-    const bool hasShearY = m_style.fontShiftY != 0;
-
-    if(!is_dist && !jitter && !hasShearX && !hasShearY)
-    {
-        const bool isIdentityRot = (m_style.fontAngleZ == 0 && m_style.fontAngleX == 0 && m_style.fontAngleY == 0 && z0 == 0);
-        if(isIdentityRot)
-        {
-            for(size_t i = 0; i < mPathPoints; i++)
-            {
-                float px = (float)mpPathPoints[i].x;
-                float py = (float)mpPathPoints[i].y;
-                float tx = px * xscale - xorg;
-                float ty = py * yscale - yorg;
-                float x = (tx * xzoomf) / MaxSs(xzoomf, 1000.0f);
-                float y = (ty * yzoomf) / MaxSs(yzoomf, 1000.0f);
-                x = x + xorg;
-                y = y + yorg;
-                x = x + 0.5f;
-                y = y + 0.5f;
-                mpPathPoints[i].x = vsfm::CvtTruncSs(x);
-                mpPathPoints[i].y = vsfm::CvtTruncSs(y);
-            }
-            return;
-        }
         for(size_t i = 0; i < mPathPoints; i++)
-        {
-            const float px = (float)mpPathPoints[i].x;
-            const float py = (float)mpPathPoints[i].y;
-            const float tx = px * xscale - xorg;
-            const float ty = py * yscale - yorg;
-            const float x1 = tx * caz + ty * saz;
-            const float y1 = ty * caz - tx * saz;
-            const float y2 = y1 * cax + z0 * sax;
-            const float z2 = y1 * sax - z0 * cax;
-            const float x3 = x1 * cay + z2 * say;
-            const float z3 = x1 * say - z2 * cay;
-            float x = (x3 * xzoomf) / MaxSs(z3 + xzoomf, 1000.0f);
-            float y = (y2 * yzoomf) / MaxSs(z3 + yzoomf, 1000.0f);
-            x = x + xorg;
-            y = y + yorg;
-            x = x + 0.5f;
-            y = y + 0.5f;
-            mpPathPoints[i].x = vsfm::CvtTruncSs(x);
-            mpPathPoints[i].y = vsfm::CvtTruncSs(y);
-        }
-        return;
-    }
-
-    for(size_t i = 0; i < mPathPoints; i++)
         {
             const float px = (float)mpPathPoints[i].x;
             const float py = (float)mpPathPoints[i].y;
@@ -1656,37 +1608,12 @@ struct CRenderedTextSubtitle::RenderPool
     std::condition_variable cvDone;
     std::vector<std::thread> workers;
     const std::function<void()>* fn = nullptr;
+    std::exception_ptr firstExc;
     uint64_t gen = 0;
     size_t pending = 0;
     bool stop = false;
 
-    explicit RenderPool(unsigned totalThreads)
-    {
-        const unsigned numWorkers = totalThreads > 1 ? totalThreads - 1 : 0;
-        workers.reserve(numWorkers);
-        for (unsigned i = 0; i < numWorkers; ++i) {
-            workers.emplace_back([this] {
-                uint64_t seen = 0;
-                for (;;) {
-                    const std::function<void()>* task = nullptr;
-                    {
-                        std::unique_lock<std::mutex> lk(mtx);
-                        cvStart.wait(lk, [&] { return gen != seen; });
-                        if (stop) return;
-                        seen = gen;
-                        task = fn;
-                    }
-                    (*task)();
-                    {
-                        std::lock_guard<std::mutex> lk(mtx);
-                        if (--pending == 0) cvDone.notify_one();
-                    }
-                }
-            });
-        }
-    }
-
-    ~RenderPool()
+    void Shutdown() noexcept
     {
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -1696,6 +1623,49 @@ struct CRenderedTextSubtitle::RenderPool
         cvStart.notify_all();
         for (auto& t : workers)
             if (t.joinable()) t.join();
+        workers.clear();
+    }
+
+    explicit RenderPool(unsigned totalThreads)
+    {
+        const unsigned numWorkers = totalThreads > 1 ? totalThreads - 1 : 0;
+        workers.reserve(numWorkers);
+        try {
+            for (unsigned i = 0; i < numWorkers; ++i) {
+                workers.emplace_back([this] {
+                    uint64_t seen = 0;
+                    for (;;) {
+                        const std::function<void()>* task = nullptr;
+                        {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cvStart.wait(lk, [&] { return gen != seen; });
+                            if (stop) return;
+                            seen = gen;
+                            task = fn;
+                        }
+                        std::exception_ptr workerExc;
+                        try {
+                            (*task)();
+                        } catch (...) {
+                            workerExc = std::current_exception();
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            if (workerExc && !firstExc) firstExc = workerExc;
+                            if (--pending == 0) cvDone.notify_one();
+                        }
+                    }
+                });
+            }
+        } catch (...) {
+            Shutdown();
+            throw;
+        }
+    }
+
+    ~RenderPool()
+    {
+        Shutdown();
     }
 
     void Run(const std::function<void()>& work)
@@ -1707,16 +1677,30 @@ struct CRenderedTextSubtitle::RenderPool
         {
             std::lock_guard<std::mutex> lk(mtx);
             fn = &work;
+            firstExc = nullptr;
             pending = workers.size();
             ++gen;
         }
         cvStart.notify_all();
-        work();
+
+        std::exception_ptr callerExc;
+        try {
+            work();
+        } catch (...) {
+            callerExc = std::current_exception();
+        }
+
+        std::exception_ptr workerExc;
         {
             std::unique_lock<std::mutex> lk(mtx);
             cvDone.wait(lk, [&] { return pending == 0; });
             fn = nullptr;
+            workerExc = firstExc;
+            firstExc = nullptr;
         }
+
+        if (callerExc) std::rethrow_exception(callerExc);
+        if (workerExc) std::rethrow_exception(workerExc);
     }
 };
 
@@ -1971,6 +1955,11 @@ static inline bool WStartsWith(const wchar_t* s, int len, const wchar_t* lit, in
     return len >= litLen && wmemcmp(s, lit, (size_t)litLen) == 0;
 }
 
+static inline bool IsAsciiSpace(wchar_t c)
+{
+    return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\v' || c == L'\f';
+}
+
 bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& style, STSStyle& org, bool fAnimate)
 {
     if(!sub) return(false);
@@ -1986,8 +1975,8 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
         int cmdStart = ++j;
         while(j < slen && sdata[j] != L'(' && sdata[j] != L'\\') ++j;
         int cmdEnd = j;
-        while(cmdStart < cmdEnd && iswspace((wint_t)sdata[cmdStart])) ++cmdStart;
-        while(cmdEnd > cmdStart && iswspace((wint_t)sdata[cmdEnd - 1])) --cmdEnd;
+        while(cmdStart < cmdEnd && IsAsciiSpace(sdata[cmdStart])) ++cmdStart;
+        while(cmdEnd > cmdStart && IsAsciiSpace(sdata[cmdEnd - 1])) --cmdEnd;
         if(cmdStart >= cmdEnd) continue;
 
         CStringW cmd(sdata + cmdStart, cmdEnd - cmdStart);
@@ -2008,8 +1997,8 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                 ++j;
                 pEnd = j;
             }
-            while(pStart < pEnd && iswspace((wint_t)sdata[pStart])) ++pStart;
-            while(pEnd > pStart && iswspace((wint_t)sdata[pEnd - 1])) --pEnd;
+            while(pStart < pEnd && IsAsciiSpace(sdata[pStart])) ++pStart;
+            while(pEnd > pStart && IsAsciiSpace(sdata[pEnd - 1])) --pEnd;
             rawParams = CStringW(sdata + pStart, pEnd - pStart);
 
             int cur = pStart;
@@ -2026,16 +2015,16 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                 if(comma >= 0 && (bslash < 0 || comma < bslash))
                 {
                     int a = cur, b = comma;
-                    while(a < b && iswspace((wint_t)sdata[a])) ++a;
-                    while(b > a && iswspace((wint_t)sdata[b - 1])) --b;
+                    while(a < b && IsAsciiSpace(sdata[a])) ++a;
+                    while(b > a && IsAsciiSpace(sdata[b - 1])) --b;
                     if(a < b) params.Add(CStringW(sdata + a, b - a));
                     cur = comma + 1;
                 }
                 else
                 {
                     int a = cur, b = pEnd;
-                    while(a < b && iswspace((wint_t)sdata[a])) ++a;
-                    while(b > a && iswspace((wint_t)sdata[b - 1])) --b;
+                    while(a < b && IsAsciiSpace(sdata[a])) ++a;
+                    while(b > a && IsAsciiSpace(sdata[b - 1])) --b;
                     if(a < b) params.Add(CStringW(sdata + a, b - a));
                     break;
                 }
@@ -3921,8 +3910,21 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
         if(s->m_pClipper && !s->m_pClipper->m_built)
             jobs.push_back(RasterJob{ s->m_pClipper, nullptr, CPoint(0, 0), CPoint(0, 0), false });
 
+        bool staticMove = !s->m_effects[EF_MOVE];
+        if(s->m_effects[EF_MOVE])
+        {
+#ifdef _VSMOD
+            staticMove = s->m_effects[EF_MOVE]->param[0] == 0
+                && s->m_effects[EF_MOVE]->param[1] == s->m_effects[EF_MOVE]->param[3]
+                && s->m_effects[EF_MOVE]->param[2] == s->m_effects[EF_MOVE]->param[4];
+#else
+            staticMove = s->m_effects[EF_MOVE]->param[0] == s->m_effects[EF_MOVE]->param[2]
+                && s->m_effects[EF_MOVE]->param[1] == s->m_effects[EF_MOVE]->param[3];
+#endif
+        }
         const bool subCanDropOutlines = s->m_fAnimated
-            || (!s->m_effects[EF_MOVE] && !s->m_effects[EF_BANNER] && !s->m_effects[EF_SCROLL]);
+            || ((fPosOverride || fOrgOverride)
+                && staticMove && !s->m_effects[EF_BANNER] && !s->m_effects[EF_SCROLL]);
 
         CPoint lp = prep.p2;
         POSITION lpos = s->GetHeadPosition();
@@ -4029,6 +4031,9 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
         const int alpha = prep.alpha;
         m_time = prep.subTime;
 
+#ifndef _VSMOD
+        if(s->m_pClipper) s->m_pClipper->EnsureFullMask();
+#endif
         BYTE* pAlphaMask = s->m_pClipper ? s->m_pClipper->m_pAlphaMask : NULL;
 #ifdef _VSMOD
         MOD_MOVEVC& mod_vc = prep.mod_vc;

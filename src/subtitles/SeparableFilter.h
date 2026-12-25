@@ -55,7 +55,7 @@ inline void AccumulateRowU32(uint32_t* acc, const unsigned char* src, int width,
     if (kv == 0) return;
     int x = 0;
 #if defined(VSFM_HAVE_SSE2)
-    if (kv > 0 && kv <= 32767) {
+    if (kv > 0 && kv <= 257) {
         const __m128i zero = _mm_setzero_si128();
         const __m128i k16 = _mm_set1_epi16((short)kv);
         for (; x + 16 <= width; x += 16) {
@@ -348,7 +348,7 @@ struct GaussianKernel
         thread_local int nextSlot = 0;
 
         for (int i = 0; i < 8; ++i) {
-            if (cache[i].sigma == sigma) {
+            if (cache[i].width > 0 && cache[i].sigma == sigma) {
                 kernel = cache[i].data.data();
                 width = cache[i].width;
                 divisor = cache[i].divisor;
