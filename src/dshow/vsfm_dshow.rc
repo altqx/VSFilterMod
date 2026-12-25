@@ -1,0 +1,25 @@
+#include <winresrc.h>
+#include "resource.h"
+
+STRINGTABLE
+BEGIN
+    IDS_DVS_MINIMAL_TITLE   "VSFilterMod"
+END
+
+IDD_DVS_MINIMAL_PAGE DIALOGEX 0, 0, 260, 120
+STYLE DS_SETFONT | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Subtitle file:", IDC_SUB_FILE_LABEL, 8, 12, 54, 10
+    EDITTEXT        IDC_SUB_FILE_EDIT, 66, 10, 134, 14, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_SUB_FILE_BROWSE, 204, 9, 48, 16
+
+    LTEXT           "Track:", IDC_TRACK_LABEL, 8, 36, 54, 10
+    COMBOBOX        IDC_TRACK_COMBO, 66, 34, 186, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT           "Delay:", IDC_DELAY_LABEL, 8, 60, 54, 10
+    EDITTEXT        IDC_DELAY_EDIT, 66, 58, 60, 14, ES_AUTOHSCROLL
+    LTEXT           "ms", IDC_DELAY_UNIT, 132, 60, 20, 10
+
+    AUTOCHECKBOX    "Show subtitles", IDC_ENABLE_CHECK, 66, 84, 120, 12
+END

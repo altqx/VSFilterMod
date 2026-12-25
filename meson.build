@@ -159,7 +159,20 @@ vsfm_src = files(
     'src/subtitles/TextFile.cpp',
     'src/subtitles/VobSubFile.cpp',
     'src/subtitles/VobSubImage.cpp',
+    'src/dshow/vsfm_dshow_core.cpp',
 ) + font_src
+
+dshow_opt = get_option('directshow')
+if dshow_opt.enabled()
+    if host_system != 'windows' or cxx.get_id() != 'msvc'
+        error('directshow option requires Windows with MSVC')
+    endif
+    enable_dshow = true
+elif dshow_opt.auto()
+    enable_dshow = (host_system == 'windows' and cxx.get_id() == 'msvc')
+else
+    enable_dshow = false
+endif
 
 # The version lives in the project() call above and nowhere else: it is
 # configured into vsfm_version.h (and, on Windows, the file properties).
@@ -172,12 +185,15 @@ version_conf.set('PATCH', version_parts[2])
 configure_file(input : 'src/vsfm_version.h.in', output : 'vsfm_version.h',
                configuration : version_conf)
 
-# Windows version resources for the plugin and vsfmrender.
+# Windows version resources for the plugin and vsfmrender. When DirectShow is
+# enabled, combine the version block and the property-page dialog resource into
+# one .rc so MSVC cvtres.exe never sees two separate resource files.
 version_rc = {}
 if host_system == 'windows'
     winmod = import('windows')
+    plugin_desc = enable_dshow ? 'VSFilterMod subtitle renderer (DirectShow, CSRI, AviSynth+ and VapourSynth)' : 'VSFilterMod subtitle renderer (CSRI, AviSynth+ and VapourSynth plugin)'
     foreach target, info : {
-        'plugin' : ['VSFilterMod subtitle renderer (CSRI, AviSynth+ and VapourSynth plugin)', 'vsfiltermod', 'vsfiltermod.dll', 'VFT_DLL'],
+        'plugin' : [plugin_desc, 'vsfiltermod', 'vsfiltermod.dll', 'VFT_DLL'],
         'renderer' : ['VSFilterMod BDN+XML renderer', 'vsfmrender', 'vsfmrender.exe', 'VFT_APP'],
     }
         rc_conf = configuration_data()
@@ -189,11 +205,98 @@ if host_system == 'windows'
         rc = configure_file(input : 'src/vsfm_version.rc.in',
                             output : info[1] + '_version.rc',
                             configuration : rc_conf)
-        version_rc += {target : winmod.compile_resources(rc)}
+        if target == 'plugin' and enable_dshow
+            combined_conf = configuration_data()
+            combined_conf.set('VERSION_RC', (meson.current_build_dir() / (info[1] + '_version.rc')).replace('\\', '/'))
+            combined_conf.set('DSHOW_RC', (meson.current_source_dir() / 'src/dshow/vsfm_dshow.rc').replace('\\', '/'))
+            combined_rc = configure_file(input : 'src/dshow/vsfm_plugin.rc.in',
+                                         output : 'vsfiltermod_plugin.rc',
+                                         configuration : combined_conf)
+            version_rc += {target : winmod.compile_resources(combined_rc,
+                include_directories : include_directories('src/dshow'))}
+        else
+            version_rc += {target : winmod.compile_resources(rc)}
+        endif
     endforeach
 endif
 
 inc = include_directories('.', 'src', 'src/vsfilter', 'include')
+
+# ---------------------------------------------------------------------------
+# Isolated core and DirectShow static libraries
+#
+# Core TUs compile with src/compat/ and strict /fp:precise. DirectShow TUs
+# compile in separate static libraries that never see src/compat/,
+# src/subtitles/, or src/font/, crossing only src/dshow/vsfm_dshow_core.h.
+# ---------------------------------------------------------------------------
+
+vsfm_core_lib = static_library('vsfm_core',
+    vsfm_src,
+    include_directories : inc,
+    dependencies : deps,
+    gnu_symbol_visibility : 'hidden')
+
+dshow_libs = []
+dshow_deps = []
+dshow_inc = []
+if enable_dshow
+    dshow_inc = include_directories('src/dshow', 'src/dshow/BaseClasses', 'src/dshow/dsutil', 'src/dshow/subpic')
+
+    baseclasses_src = files(
+        'src/dshow/BaseClasses/amfilter.cpp',
+        'src/dshow/BaseClasses/amvideo.cpp',
+        'src/dshow/BaseClasses/arithutil.cpp',
+        'src/dshow/BaseClasses/combase.cpp',
+        'src/dshow/BaseClasses/cprop.cpp',
+        'src/dshow/BaseClasses/ctlutil.cpp',
+        'src/dshow/BaseClasses/dllentry.cpp',
+        'src/dshow/BaseClasses/dllsetup.cpp',
+        'src/dshow/BaseClasses/mtype.cpp',
+        'src/dshow/BaseClasses/transfrm.cpp',
+        'src/dshow/BaseClasses/wxdebug.cpp',
+        'src/dshow/BaseClasses/wxlist.cpp',
+        'src/dshow/BaseClasses/wxutil.cpp',
+    )
+
+    baseclasses_lib = static_library('vsfm_baseclasses',
+        baseclasses_src,
+        include_directories : dshow_inc,
+        cpp_args : ['/UWIN32_LEAN_AND_MEAN', '/UNOMINMAX', '/wd4996', '/wd4267', '/wd4244', '/wd4458', '/wd4312', '/wd4311'],
+        override_options : ['warning_level=0'])
+
+    dshow_filter_src = files(
+        'src/dshow/dsutil/DSUtil.cpp',
+        'src/dshow/subpic/ISubPic.cpp',
+        'src/dshow/subpic/MemSubPic.cpp',
+        'src/dshow/BaseVideoFilter.cpp',
+        'src/dshow/CoreSubStream.cpp',
+        'src/dshow/SubtitleInputPin.cpp',
+        'src/dshow/DirectVobSub.cpp',
+        'src/dshow/DirectVobSubFilter.cpp',
+        'src/dshow/Copy.cpp',
+        'src/dshow/MinimalPPage.cpp',
+        'src/dshow/VSFilter.cpp',
+    )
+
+    dshow_lib = static_library('vsfm_dshow',
+        dshow_filter_src,
+        include_directories : dshow_inc,
+        cpp_args : ['/UWIN32_LEAN_AND_MEAN', '/wd4996'])
+
+    dshow_deps += [
+        cxx.find_library('strmiids'),
+        cxx.find_library('winmm'),
+        cxx.find_library('oleaut32'),
+        cxx.find_library('uuid'),
+        cxx.find_library('comdlg32'),
+        cxx.find_library('advapi32'),
+        cxx.find_library('gdi32'),
+        cxx.find_library('user32'),
+        cxx.find_library('version'),
+    ]
+    dshow_def = host_cpu == 'x86' ? 'src/dshow/VSFilterMod.def' : 'src/dshow/VSFilterMod64.def'
+    dshow_libs += [dshow_lib, baseclasses_lib]
+endif
 
 # ---------------------------------------------------------------------------
 # The CSRI plugin
@@ -238,15 +341,30 @@ if host_system != 'windows' and host_system != 'darwin'
     plugin_link_args += cxx.get_supported_link_arguments('-Wl,--exclude-libs,ALL')
 endif
 
-csri_lib = shared_library('vsfiltermod',
-    vsfm_src + plugin_src + version_rc.get('plugin', []),
-    include_directories : inc,
-    dependencies : deps + plugin_deps,
-    name_prefix : '',
-    gnu_symbol_visibility : 'hidden',
-    link_args : plugin_link_args,
-    install : true,
-    install_dir : get_option('libdir') / 'csri')
+if enable_dshow
+    csri_lib = shared_library('vsfiltermod',
+        plugin_src + version_rc.get('plugin', []),
+        include_directories : inc,
+        link_with : [vsfm_core_lib] + dshow_libs,
+        dependencies : deps + plugin_deps + dshow_deps,
+        vs_module_defs : dshow_def,
+        name_prefix : '',
+        gnu_symbol_visibility : 'hidden',
+        link_args : plugin_link_args,
+        install : true,
+        install_dir : get_option('libdir') / 'csri')
+else
+    csri_lib = shared_library('vsfiltermod',
+        plugin_src + version_rc.get('plugin', []),
+        include_directories : inc,
+        link_with : [vsfm_core_lib],
+        dependencies : deps + plugin_deps,
+        name_prefix : '',
+        gnu_symbol_visibility : 'hidden',
+        link_args : plugin_link_args,
+        install : true,
+        install_dir : get_option('libdir') / 'csri')
+endif
 
 # ---------------------------------------------------------------------------
 # BDN+XML writer
@@ -368,6 +486,29 @@ if get_option('tests')
     # there, not unsigned long), so they cannot link against the rest of a
     # Windows build. Compiling is the whole point. It needs the POSIX
     # <strings.h>, which MinGW has and MSVC does not.
+    if enable_dshow
+        dshow_parity_test = executable('dshow_parity_test',
+            files('tests/dshow/dshow_parity_test.cpp'),
+            include_directories : dshow_inc,
+            cpp_args : ['/UWIN32_LEAN_AND_MEAN', '/wd4996'],
+            link_with : [baseclasses_lib],
+            dependencies : dshow_deps + [cxx.find_library('ole32')],
+            build_by_default : false)
+
+        py_dshow = find_program('python3', 'python', required : false)
+        if py_dshow.found()
+            test('dshow-parity', py_dshow,
+                 args : [files('tests/dshow/run_parity.py'),
+                         dshow_parity_test.full_path(),
+                         csri_lib.full_path(),
+                         meson.current_build_dir() / 'dshow-cases',
+                         meson.current_build_dir() / 'dshow-vobsub',
+                         files('tests/consistency/fonts/VSFMTest-Regular.ttf')],
+                 depends : [csri_lib, dshow_parity_test],
+                 timeout : 300)
+        endif
+    endif
+
     if host_system == 'windows' and cxx.has_header('strings.h')
         static_library('posix_headers_probe',
             files('tests/posix_headers_probe.cpp'),
@@ -380,6 +521,7 @@ endif
 summary({
     'font backend'   : font_backend,
     'target'         : host_system + '/' + host_cpu,
+    'DirectShow'     : enable_dshow,
     'BDN+XML writer' : get_option('bdnxml'),
     'AviSynth+ entry': get_option('avisynth'),
     'VapourSynth entry': get_option('vapoursynth'),

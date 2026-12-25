@@ -167,6 +167,7 @@ jobs:
           CXX: cl
         run: >
           meson setup build %SUBPROJECT_ARGS%
+          -Ddirectshow=enabled
           -Db_vscrt=static_from_buildtype
           -Dzlib:default_library=static
 
@@ -249,6 +250,24 @@ jobs:
             echo "::error::the plugin exports FreeType or libpng symbols"
             exit 1
           fi
+
+      - name: Check Windows DLL exports & dependencies
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          python -c "import subprocess, sys; exp = subprocess.check_output(['dumpbin', '/exports', 'build/vsfiltermod.dll'], text=True); dep = subprocess.check_output(['dumpbin', '/dependents', 'build/vsfiltermod.dll'], text=True); print(exp); print(dep); req = ['DllRegisterServer', 'DllUnregisterServer', 'DllGetClassObject', 'DllCanUnloadNow', 'DirectVobSub', 'csri_open_mem', 'vsfm_render_native', 'vsfm_add_memory_font']; miss = [s for s in req if s not in exp]; bad = [b for b in ('VCRUNTIME', 'MSVCP', 'MFC140') if b in dep.upper()]; sys.exit('missing exports: ' + str(miss) + ' bad imports: ' + str(bad)) if (miss or bad) else print('Windows DLL exports & imports OK')"
+
+      - name: Smoke-test DirectShow COM registration (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          if "${{ matrix.msvc_arch }}"=="x86" (
+            %SystemRoot%\SysWOW64\regsvr32.exe /s build\vsfiltermod.dll
+            %SystemRoot%\SysWOW64\regsvr32.exe /s /u build\vsfiltermod.dll
+          ) else (
+            regsvr32 /s build\vsfiltermod.dll
+            regsvr32 /s /u build\vsfiltermod.dll
+          )
 
       - name: Report exported symbols
         run: |
