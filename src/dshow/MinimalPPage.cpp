@@ -142,7 +142,7 @@ HRESULT CDVSMinimalPPage::OnApplyChanges()
     m_pDVS->get_FileName(curFn);
     if (_wcsicmp(fn, curFn) != 0) {
         HRESULT hr = m_pDVS->put_FileName(fn);
-        if (FAILED(hr))
+        if (FAILED(hr) && fn[0] != L'\0')
             return hr;
         m_bInitializing = true;
         RefreshTracks();

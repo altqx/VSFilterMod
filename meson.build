@@ -278,13 +278,21 @@ if enable_dshow
         'src/dshow/DirectVobSubFilter.cpp',
         'src/dshow/Copy.cpp',
         'src/dshow/MinimalPPage.cpp',
-        'src/dshow/VSFilter.cpp',
     )
 
     dshow_lib = static_library('vsfm_dshow',
         dshow_filter_src,
         include_directories : dshow_inc,
         cpp_args : ['-DNOMINMAX', '/wd4996'])
+
+    # Link VSFilter.cpp as a direct object into vsfiltermod.dll so our DllMain
+    # resolves before LIBCMT's dll_dllmain_stub.obj (avoiding LNK2005) while
+    # keeping VSFilter.cpp isolated from src/compat/.
+    dshow_entry_lib = static_library('vsfm_dshow_entry',
+        files('src/dshow/VSFilter.cpp'),
+        include_directories : dshow_inc,
+        cpp_args : ['-DNOMINMAX', '/wd4996'],
+        build_by_default : false)
 
     dshow_deps += [
         cxx.find_library('strmiids'),
@@ -347,6 +355,7 @@ endif
 if enable_dshow
     csri_lib = shared_library('vsfiltermod',
         plugin_src + version_rc.get('plugin', []),
+        objects : dshow_entry_lib.extract_all_objects(recursive : false),
         include_directories : inc,
         cpp_args : ['-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX'],
         link_with : [vsfm_core_lib] + dshow_libs,
