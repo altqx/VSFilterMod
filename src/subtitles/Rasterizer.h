@@ -43,10 +43,18 @@ public:
     int hfull;		// full height
     BYTE* alphamask;
     bool isInverse;
+    CRect maskRect;
+    BYTE bgAlpha;
+    const BYTE* maskData;
 
     MOD_MOVEVC();
 
-    BYTE GetAlphaValue(int wx, int wy);
+    BYTE GetAlphaValue(int wx, int wy) const;
+    /* Resolves one scanline `wy` over columns `[0, w)`. Returns nullptr if the
+     * entire row has a single constant alpha (written to `uniformVal`);
+     * otherwise returns a pointer to `w` clip-alpha bytes (either directly
+     * inside `maskData` or written into `scratch`). */
+    const BYTE* GetRowAlpha(int wy, int w, BYTE* scratch, BYTE& uniformVal) const;
     void clear();
 };
 #endif
@@ -75,8 +83,8 @@ public:
 
 #ifdef _VSMOD
     int typ;
-    MOD_GRADIENT mod_grad;
-    MOD_MOVEVC mod_vc;
+    const MOD_GRADIENT* mod_grad;
+    const MOD_MOVEVC* mod_vc;
 #else
     BYTE* am;
 #endif
@@ -162,6 +170,7 @@ public:
     bool ScanConvert();
     bool CreateWidenedRegion(int borderX, int borderY);
     void DeleteOutlines();
+    void FreeOverlay() { _TrashOverlay(); }
     bool Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlur);
     int getOverlayWidth();
 #ifdef _VSMOD // patch m004. gradient colors

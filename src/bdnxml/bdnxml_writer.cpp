@@ -46,6 +46,19 @@ struct Surface
     }
 
     void Clear() { std::fill(pixels.begin(), pixels.end(), kTransparent); }
+
+    void ClearRect(const RECT& box)
+    {
+        const int x0 = std::max<int>(0, box.left);
+        const int y0 = std::max<int>(0, box.top);
+        const int x1 = std::min<int>(width, box.right);
+        const int y1 = std::min<int>(height, box.bottom);
+        if (x0 >= x1 || y0 >= y1) return;
+        for (int y = y0; y < y1; ++y) {
+            DWORD* row = &pixels[(size_t)y * width];
+            std::fill(row + x0, row + x1, kTransparent);
+        }
+    }
 };
 
 /* Converts one native pixel to RGBA exactly as upstream's MaskSubMod does,
@@ -434,6 +447,7 @@ bool RenderBdnXml(const std::string& subtitlePath,
     };
 
     const RECT fullFrame = {0, 0, options.width, options.height};
+    RECT prevDirty = {0, 0, 0, 0};
 
     for (int n = std::max(0, options.firstFrame); n < endFrame; ++n) {
         if (progress && !progress->OnFrame(n, endFrame)) { aborted = true; break; }
@@ -449,9 +463,10 @@ bool RenderBdnXml(const std::string& subtitlePath,
             continue;
         }
 
-        surface.Clear();
+        surface.ClearRect(prevDirty);
         RECT bbox = {0, 0, 0, 0};
         rts.Render(spd, rt, kQueueFps, bbox);
+        prevDirty = bbox;
 
         RECT ink = bbox;
         const bool visible = ClampBox(&ink, options.width, options.height) &&

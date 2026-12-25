@@ -297,8 +297,9 @@ class CAtlMap
     {
         K key;
         V value;
+        Node* prev;
         Node* next;
-        Node(const K& k, const V& v) : key(k), value(v), next(nullptr) {}
+        Node(const K& k, const V& v) : key(k), value(v), prev(nullptr), next(nullptr) {}
     };
 
 public:
@@ -372,20 +373,18 @@ public:
 private:
     void Link(Node* n)
     {
+        n->prev = m_tail;
+        n->next = nullptr;
         if (m_tail) m_tail->next = n; else m_head = n;
         m_tail = n;
         m_index[n->key] = n;
     }
-    void Unlink(Node* target)
+    void Unlink(Node* n)
     {
-        Node* prev = nullptr;
-        for (Node* n = m_head; n; prev = n, n = n->next) {
-            if (n != target) continue;
-            if (prev) prev->next = n->next; else m_head = n->next;
-            if (n == m_tail) m_tail = prev;
-            delete n;
-            return;
-        }
+        if (!n) return;
+        if (n->prev) n->prev->next = n->next; else m_head = n->next;
+        if (n->next) n->next->prev = n->prev; else m_tail = n->prev;
+        delete n;
     }
     void CopyFrom(const CAtlMap& o)
     {

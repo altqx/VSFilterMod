@@ -122,8 +122,9 @@ private:
 
     /* Finds a fallback face for every code point of `str` this face has no
      * glyph for. Opens fonts, so it must run before the FreeType lock is
-     * taken; Resolve then only reads what it found. */
-    void PrepareFallbacks(const wchar_t* str, int len) const;
+     * taken; Resolve then only reads what it found. Returns true when at least
+     * one character in `str` resolved to a fallback face. */
+    bool PrepareFallbacks(const wchar_t* str, int len) const;
     GlyphSource Resolve(uint32_t cp) const;
     /* Whether any character of `str` is drawn from a fallback face. */
     bool RunUsesFallback(const wchar_t* str, int len) const;

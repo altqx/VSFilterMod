@@ -25,7 +25,9 @@
 #include FT_MULTIPLE_MASTERS_H
 
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -107,56 +109,6 @@ struct PathBuilder
     }
 };
 
-int OnMoveTo(const FT_Vector* to, void* user)
-{
-    PathBuilder* b = (PathBuilder*)user;
-    b->CloseContour();
-    b->Emit(to->x, to->y, kMoveTo);
-    b->contourOpen = true;
-    return 0;
-}
-
-int OnLineTo(const FT_Vector* to, void* user)
-{
-    PathBuilder* b = (PathBuilder*)user;
-    b->Emit(to->x, to->y, kLineTo);
-    return 0;
-}
-
-/* GetPath() only ever hands back cubics, and Rasterizer::ScanConvert reads
- * PT_BEZIERTO in groups of three, so TrueType quadratics are degree-elevated
- * exactly rather than approximated. */
-int OnConicTo(const FT_Vector* control, const FT_Vector* to, void* user)
-{
-    PathBuilder* b = (PathBuilder*)user;
-
-    const FT_Pos p0x = b->cur.x;
-    const FT_Pos p0y = b->cur.y;
-
-    const FT_Pos c1x = p0x + 2 * (control->x - p0x) / 3;
-    const FT_Pos c1y = p0y + 2 * (control->y - p0y) / 3;
-    const FT_Pos c2x = to->x + 2 * (control->x - to->x) / 3;
-    const FT_Pos c2y = to->y + 2 * (control->y - to->y) / 3;
-
-    b->Emit(c1x, c1y, kBezierTo);
-    b->Emit(c2x, c2y, kBezierTo);
-    b->Emit(to->x, to->y, kBezierTo);
-    return 0;
-}
-
-int OnCubicTo(const FT_Vector* c1, const FT_Vector* c2, const FT_Vector* to, void* user)
-{
-    PathBuilder* b = (PathBuilder*)user;
-    b->Emit(c1->x, c1->y, kBezierTo);
-    b->Emit(c2->x, c2->y, kBezierTo);
-    b->Emit(to->x, to->y, kBezierTo);
-    return 0;
-}
-
-const FT_Outline_Funcs kOutlineFuncs = {
-    OnMoveTo, OnLineTo, OnConicTo, OnCubicTo, 0, 0
-};
-
 /* Decodes one code point, advancing `i`. Handles UTF-16 surrogate pairs on
  * Windows, where wchar_t is 16 bits. */
 uint32_t NextCodePoint(const wchar_t* s, int len, int& i)
@@ -185,15 +137,21 @@ struct Library
     FT_Library ft = nullptr;
     std::mutex lock;
 
-    static Library& Get()
+    static std::shared_ptr<Library> Shared()
     {
-        static Library inst;
+        static std::shared_ptr<Library> inst(new Library());
         return inst;
     }
 
+    static Library& Get()
+    {
+        return *Shared();
+    }
+
+    ~Library() { if (ft) FT_Done_FreeType(ft); }
+
 private:
     Library() { FT_Init_FreeType(&ft); }
-    ~Library() { if (ft) FT_Done_FreeType(ft); }
 };
 
 } // namespace
@@ -323,6 +281,93 @@ void EmboldenLikeGdi(FT_Outline* outline, const GdiBold& bold)
     std::copy(moved.begin(), moved.end(), pts);
 }
 
+struct CachedCmd
+{
+    FT_Pos x;
+    FT_Pos y;
+    BYTE type;
+};
+
+struct CachedGlyph
+{
+    bool valid = false;
+    bool emboldened = false;
+    bool hasOutline = false;
+    int advanceX = 0;
+    int vertAdvance = 0;
+    FT_Pos vertOriginY = 0;
+    FT_BBox bbox = { 0, 0, 0, 0 };
+    std::vector<CachedCmd> cmds;
+};
+
+struct CachePathBuilder
+{
+    std::vector<CachedCmd>* out;
+    bool contourOpen = false;
+    FT_Vector cur = { 0, 0 };
+
+    void Emit(FT_Pos x, FT_Pos y, BYTE type)
+    {
+        out->push_back(CachedCmd{ x, y, type });
+        cur.x = x;
+        cur.y = y;
+    }
+
+    void CloseContour()
+    {
+        if (contourOpen && !out->empty())
+            out->back().type |= kClose;
+        contourOpen = false;
+    }
+};
+
+int CacheOnMoveTo(const FT_Vector* to, void* user)
+{
+    CachePathBuilder* b = (CachePathBuilder*)user;
+    b->CloseContour();
+    b->Emit(to->x, to->y, kMoveTo);
+    b->contourOpen = true;
+    return 0;
+}
+
+int CacheOnLineTo(const FT_Vector* to, void* user)
+{
+    CachePathBuilder* b = (CachePathBuilder*)user;
+    b->Emit(to->x, to->y, kLineTo);
+    return 0;
+}
+
+int CacheOnConicTo(const FT_Vector* control, const FT_Vector* to, void* user)
+{
+    CachePathBuilder* b = (CachePathBuilder*)user;
+    const FT_Pos p0x = b->cur.x;
+    const FT_Pos p0y = b->cur.y;
+    const FT_Pos c1x = p0x + 2 * (control->x - p0x) / 3;
+    const FT_Pos c1y = p0y + 2 * (control->y - p0y) / 3;
+    const FT_Pos c2x = to->x + 2 * (control->x - to->x) / 3;
+    const FT_Pos c2y = to->y + 2 * (control->y - to->y) / 3;
+    b->Emit(c1x, c1y, kBezierTo);
+    b->Emit(c2x, c2y, kBezierTo);
+    b->Emit(to->x, to->y, kBezierTo);
+    return 0;
+}
+
+int CacheOnCubicTo(const FT_Vector* c1, const FT_Vector* c2, const FT_Vector* to, void* user)
+{
+    CachePathBuilder* b = (CachePathBuilder*)user;
+    b->Emit(c1->x, c1->y, kBezierTo);
+    b->Emit(c2->x, c2->y, kBezierTo);
+    b->Emit(to->x, to->y, kBezierTo);
+    return 0;
+}
+
+const FT_Outline_Funcs kCacheOutlineFuncs = {
+    CacheOnMoveTo, CacheOnLineTo, CacheOnConicTo, CacheOnCubicTo, 0, 0
+};
+
+const FT_UInt kUncachedGlyph = ~static_cast<FT_UInt>(0);
+const size_t kMaxCachedGlyphsPerFace = 2048;
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -332,6 +377,7 @@ void EmboldenLikeGdi(FT_Outline* outline, const GdiBold& bold)
 class FontFaceImpl
 {
 public:
+    std::shared_ptr<Library> lib;
     FT_Face face = nullptr;
     std::shared_ptr<FontData> data;
 
@@ -372,6 +418,10 @@ public:
     mutable bool lastEmboldened = false;
     mutable FT_BBox lastPlainBox = { 0, 0, 0, 0 };
 
+    mutable std::array<FT_UInt, 128> asciiGlyph;
+    mutable std::unordered_map<uint32_t, FT_UInt> glyphIndexCache;
+    mutable std::unordered_map<FT_UInt, CachedGlyph> glyphCache;
+
     /* In GDI path units (= pixels at the requested cell height). */
     int underlinePos = 0;       // distance below the baseline to the top edge
     int underlineThickness = 1;
@@ -381,26 +431,68 @@ public:
     int emSize = 0;
     bool cellIsEm = false;      // OS/2 usWinAscent + usWinDescent == unitsPerEm
 
+    FontFaceImpl() : lib(Library::Shared()) { asciiGlyph.fill(kUncachedGlyph); }
+
     ~FontFaceImpl()
     {
-        if (face) {
-            std::lock_guard<std::mutex> g(Library::Get().lock);
+        if (face && lib) {
+            std::lock_guard<std::mutex> g(lib->lock);
             FT_Done_Face(face);
         }
     }
 
     FT_UInt GlyphIndex(uint32_t cp) const
     {
-        FT_UInt gi = FT_Get_Char_Index(face, cp);
-        if (gi) return gi;
-
-        /* Symbol fonts (Wingdings and friends) map their glyphs into the
-         * private-use block at 0xF000. GDI does this remap implicitly. */
-        if (cp < 0x100) {
-            gi = FT_Get_Char_Index(face, 0xF000 + cp);
-            if (gi) return gi;
+        if (cp < 128) {
+            FT_UInt gi = asciiGlyph[cp];
+            if (gi != kUncachedGlyph) return gi;
+            gi = FT_Get_Char_Index(face, cp);
+            if (!gi) gi = FT_Get_Char_Index(face, 0xF000 + cp);
+            asciiGlyph[cp] = gi;
+            return gi;
         }
-        return 0;
+        auto it = glyphIndexCache.find(cp);
+        if (it != glyphIndexCache.end()) return it->second;
+
+        FT_UInt gi = FT_Get_Char_Index(face, cp);
+        if (!gi && cp < 0x100) gi = FT_Get_Char_Index(face, 0xF000 + cp);
+        if (glyphIndexCache.size() < 4096) glyphIndexCache.emplace(cp, gi);
+        return gi;
+    }
+
+    const CachedGlyph* GetCachedGlyph(FT_UInt gi) const
+    {
+        auto it = glyphCache.find(gi);
+        if (it != glyphCache.end())
+            return it->second.valid ? &it->second : nullptr;
+
+        if (glyphCache.size() >= kMaxCachedGlyphsPerFace)
+            glyphCache.clear();
+
+        CachedGlyph cg;
+        if (LoadGlyph(gi)) {
+            const FT_GlyphSlot slot = face->glyph;
+            cg.valid = true;
+            cg.advanceX = Round26_6(slot->advance.x);
+            cg.vertAdvance = Round26_6(slot->metrics.vertAdvance);
+            cg.vertOriginY = vertOriginY;
+            cg.emboldened = lastEmboldened;
+            cg.hasOutline = slot->outline.n_points > 0;
+            if (lastEmboldened) {
+                cg.bbox = lastPlainBox;
+            } else if (rotated && cg.hasOutline) {
+                FT_Outline_Get_BBox(&slot->outline, &cg.bbox);
+            }
+            if (cg.hasOutline) {
+                cg.cmds.reserve((size_t)slot->outline.n_points * 2);
+                CachePathBuilder cb;
+                cb.out = &cg.cmds;
+                FT_Outline_Decompose(&slot->outline, &kCacheOutlineFuncs, &cb);
+                cb.CloseContour();
+            }
+        }
+        auto ins = glyphCache.emplace(gi, std::move(cg));
+        return ins.first->second.valid ? &ins.first->second : nullptr;
     }
 
     bool LoadGlyph(FT_UInt gi) const
@@ -753,30 +845,28 @@ struct RotatedGlyph
 };
 
 /* `c` and `s` are |cos| and |sin| of the orientation. */
-RotatedGlyph MeasureRotated(const FontFaceImpl* impl, double c, double s, double ascent)
+RotatedGlyph MeasureRotated(const FontFaceImpl* impl, const CachedGlyph& cg, double c, double s, double ascent)
 {
-    const FT_GlyphSlot slot = impl->face->glyph;
     RotatedGlyph g;
-    g.width = (double)Round26_6(slot->advance.x);
+    g.width = (double)cg.advanceX;
 
     double top = 0.0, bottom = 0.0, boldTop = 0.0;
-    if (impl->lastEmboldened) {
+    if (cg.emboldened) {
         /* GDI measures a simulated bold glyph by its plain ink box grown by
          * the bold strengths -- Sy at the top, Sx at the right, neither
          * shrunk nor stretched for the angle -- not by the emboldened
          * outline; its advance has already grown by the pixel. Probed on
          * SimSun glyphs falling back from bold Arial at 30 and 45 degrees:
          * the extent's cx grows by exactly Sx, the steps match to a pixel. */
-        const FT_BBox& box = impl->lastPlainBox;
+        const FT_BBox& box = cg.bbox;
         const int sy = (impl->emSize + 49) / 50 - 1;
         top = box.yMax / 64.0;
         boldTop = sy;
         bottom = box.yMin / 64.0;
         g.inkLeft = std::floor(box.xMin / 64.0);
         g.inkRight = std::ceil(box.xMax / 64.0) + sy + 1;
-    } else if (slot->outline.n_points > 0) {
-        FT_BBox box;
-        FT_Outline_Get_BBox(&slot->outline, &box);
+    } else if (cg.hasOutline) {
+        const FT_BBox& box = cg.bbox;
         top = box.yMax / 64.0;
         bottom = box.yMin / 64.0;
         /* GDI's black box is whole pixels, rounded outwards. */
@@ -987,11 +1077,10 @@ bool FontFace::TextExtent(const wchar_t* str, int len, SIZE* extent) const
     if (!m_impl || !str) return false;
     if (len < 0) len = (int)std::wcslen(str);
 
-    PrepareFallbacks(str, len);
+    const bool fallback = PrepareFallbacks(str, len);
     std::lock_guard<std::mutex> g(Library::Get().lock);
 
-    const bool fallback = RunUsesFallback(str, len);
-    const bool keep = RunKeepsAdvances(str, len);
+    const bool keep = m_impl->rotated ? RunKeepsAdvances(str, len) : false;
 
     if (m_impl->rotated && (!keep || fallback)) {
         const double c = m_impl->rotCos, s = m_impl->rotSin;
@@ -1005,9 +1094,10 @@ bool FontFace::TextExtent(const wchar_t* str, int len, SIZE* extent) const
         while (i < len) {
             const GlyphSource src = Resolve(NextCodePoint(str, len, i));
             const int kern = segments.Next(src);
-            if (!src.impl->LoadGlyph(src.glyph)) continue;
+            const CachedGlyph* cg = src.impl->GetCachedGlyph(src.glyph);
+            if (!cg) continue;
 
-            const RotatedGlyph rg = MeasureRotated(src.impl, ac, as, m_metrics.ascent);
+            const RotatedGlyph rg = MeasureRotated(src.impl, *cg, ac, as, m_metrics.ascent);
             const bool plain = keep && segments.InBase();
             if (plain) pen += kern;
             const double pivot = pen + rg.Left(s);
@@ -1035,21 +1125,34 @@ bool FontFace::TextExtent(const wchar_t* str, int len, SIZE* extent) const
 
     int total = 0;
     int i = 0;
+    if (!fallback && !m_impl->vertical) {
+        const FontFaceImpl* impl = m_impl.get();
+        while (i < len) {
+            const uint32_t cp = NextCodePoint(str, len, i);
+            const FT_UInt gi = impl->GlyphIndex(cp);
+            const CachedGlyph* cg = impl->GetCachedGlyph(gi);
+            if (!cg) continue;
+            total += cg->advanceX;
+        }
+        extent->cx = total;
+        return true;
+    }
+
     RunSegments segments(m_impl.get(), fallback);
     while (i < len) {
         const GlyphSource src = Resolve(NextCodePoint(str, len, i));
         /* See "Glyph fallback": such a run is kerned. */
         total += segments.Next(src);
-        if (!src.impl->LoadGlyph(src.glyph)) continue;
-        const FT_GlyphSlot slot = src.impl->face->glyph;
+        const CachedGlyph* cg = src.impl->GetCachedGlyph(src.glyph);
+        if (!cg) continue;
         /* GDI rounds each advance before accumulating; matching that keeps
          * per-character and whole-run measurements consistent, which the
          * \fsp path in CText depends on. A glyph an '@' face turns on its
          * side steps by its vertical advance. */
         if (src.impl->vertical && TurnsInVerticalFont(src.codePoint))
-            total += Round26_6(slot->metrics.vertAdvance);
+            total += cg->vertAdvance;
         else
-            total += Round26_6(slot->advance.x);
+            total += cg->advanceX;
     }
 
     extent->cx = total;
@@ -1061,7 +1164,7 @@ bool FontFace::AppendString(const wchar_t* str, int len, int dx, int dy, GlyphPa
     if (!m_impl || !str) return false;
     if (len < 0) len = (int)std::wcslen(str);
 
-    PrepareFallbacks(str, len);
+    const bool fallback = PrepareFallbacks(str, len);
     std::lock_guard<std::mutex> g(Library::Get().lock);
 
     PathBuilder b;
@@ -1076,7 +1179,6 @@ bool FontFace::AppendString(const wchar_t* str, int len, int dx, int dy, GlyphPa
 
     double rotatedPen = 0.0;
     const bool plainAdvances = m_impl->rotated && RunKeepsAdvances(str, len);
-    const bool fallback = RunUsesFallback(str, len);
     RunSegments segments(m_impl.get(), fallback);
     if (m_impl->rotated) {
         b.rotate = true;
@@ -1087,44 +1189,93 @@ bool FontFace::AppendString(const wchar_t* str, int len, int dx, int dy, GlyphPa
     }
 
     int i = 0;
-    while (i < len) {
-        const GlyphSource src = Resolve(NextCodePoint(str, len, i));
-        const FontFaceImpl* impl = src.impl;
-        const int kern = segments.Next(src);
-        if (!impl->LoadGlyph(src.glyph)) continue;
-
-        if (m_impl->rotated) {
-            const RotatedGlyph rg = MeasureRotated(impl, std::fabs(b.cosA),
-                                                   std::fabs(b.sinA), m_metrics.ascent);
-            const bool plain = plainAdvances && segments.InBase();
-            if (plain) rotatedPen += kern;
-            b.halfWidth = rg.width / 2.0;
-            b.pivotX = dx + rotatedPen + rg.Left(b.sinA);
-            FT_Outline_Decompose(&impl->face->glyph->outline, &kOutlineFuncs, &b);
-            b.CloseContour();
-            rotatedPen += plain ? rg.width : rg.up + rg.down;
-            continue;
+    if (!m_impl->rotated && !m_impl->vertical && !fallback) {
+        const FontFaceImpl* impl = m_impl.get();
+        int penPx = 0;
+        const int baseY = b.originY;
+        while (i < len) {
+            const uint32_t cp = NextCodePoint(str, len, i);
+            const CachedGlyph* cg = impl->GetCachedGlyph(impl->GlyphIndex(cp));
+            if (!cg) continue;
+            if (!cg->cmds.empty()) {
+                const int baseX = dx + penPx;
+                const size_t n = cg->cmds.size();
+                const size_t old = path.points.size();
+                path.points.resize(old + n);
+                path.types.resize(old + n);
+                POINT* dstP = path.points.data() + old;
+                BYTE* dstT = path.types.data() + old;
+                const CachedCmd* srcC = cg->cmds.data();
+                for (size_t k = 0; k < n; ++k) {
+                    dstP[k].x = baseX + Round26_6(srcC[k].x);
+                    dstP[k].y = baseY - Round26_6(srcC[k].y);
+                    dstT[k] = srcC[k].type;
+                }
+            }
+            penPx += cg->advanceX;
         }
+        b.penX = (FT_Pos)penPx << 6;
+    } else {
+        while (i < len) {
+            const GlyphSource src = Resolve(NextCodePoint(str, len, i));
+            const FontFaceImpl* impl = src.impl;
+            const int kern = segments.Next(src);
+            const CachedGlyph* cg = impl->GetCachedGlyph(src.glyph);
+            if (!cg) continue;
 
-        b.penX += (FT_Pos)kern * 64;
-        FT_Pos advance = (FT_Pos)Round26_6(impl->face->glyph->advance.x) << 6;
+            if (m_impl->rotated) {
+                const RotatedGlyph rg = MeasureRotated(impl, *cg, std::fabs(b.cosA),
+                                                       std::fabs(b.sinA), m_metrics.ascent);
+                const bool plain = plainAdvances && segments.InBase();
+                if (plain) rotatedPen += kern;
+                b.halfWidth = rg.width / 2.0;
+                b.pivotX = dx + rotatedPen + rg.Left(b.sinA);
+                path.points.reserve(path.points.size() + cg->cmds.size());
+                path.types.reserve(path.types.size() + cg->cmds.size());
+                for (const CachedCmd& c : cg->cmds)
+                    b.Emit(c.x, c.y, c.type);
+                rotatedPen += plain ? rg.width : rg.up + rg.down;
+                continue;
+            }
 
-        b.sideways = false;
-        if (impl->vertical && TurnsInVerticalFont(src.codePoint)) {
-            advance = (FT_Pos)Round26_6(impl->face->glyph->metrics.vertAdvance) << 6;
-            auto form = impl->vertForms.find(src.glyph);
-            if (form != impl->vertForms.end() && !impl->LoadGlyph(form->second))
-                impl->LoadGlyph(src.glyph);
-            b.sideways = true;
-            b.vertOriginY = impl->vertOriginY;
-            b.vertBottom = impl->vertBottom;
-            b.cellTop = dy;
+            b.penX += (FT_Pos)kern * 64;
+            FT_Pos advance = (FT_Pos)cg->advanceX << 6;
+
+            b.sideways = false;
+            const CachedGlyph* drawCg = cg;
+            if (impl->vertical && TurnsInVerticalFont(src.codePoint)) {
+                advance = (FT_Pos)cg->vertAdvance << 6;
+                auto form = impl->vertForms.find(src.glyph);
+                if (form != impl->vertForms.end()) {
+                    if (const CachedGlyph* vcg = impl->GetCachedGlyph(form->second))
+                        drawCg = vcg;
+                    else {
+                        drawCg = impl->GetCachedGlyph(src.glyph);
+                        if (!drawCg) continue;
+                    }
+                }
+                b.sideways = true;
+                b.vertOriginY = drawCg->vertOriginY;
+                b.vertBottom = impl->vertBottom;
+                b.cellTop = dy;
+            }
+
+            path.points.reserve(path.points.size() + drawCg->cmds.size());
+            path.types.reserve(path.types.size() + drawCg->cmds.size());
+            if (!b.sideways) {
+                const int baseX = dx + (int)(b.penX >> 6);
+                const int baseY = b.originY;
+                for (const CachedCmd& c : drawCg->cmds) {
+                    path.points.push_back(POINT{ baseX + Round26_6(c.x), baseY - Round26_6(c.y) });
+                    path.types.push_back(c.type);
+                }
+            } else {
+                for (const CachedCmd& c : drawCg->cmds)
+                    b.Emit(c.x, c.y, c.type);
+            }
+
+            b.penX += advance;
         }
-
-        FT_Outline_Decompose(&impl->face->glyph->outline, &kOutlineFuncs, &b);
-        b.CloseContour();
-
-        b.penX += advance;
     }
 
     /* Where a rotated font's rules go was not probed; they stay horizontal at
@@ -1190,7 +1341,51 @@ struct FontEngine::Impl
         }
     };
 
+    static const size_t kMaxCachedFaces = 128;
     std::map<Key, std::weak_ptr<FontFace> > cache;
+    std::list<std::pair<Key, std::shared_ptr<FontFace> > > lru;
+    std::map<Key, std::list<std::pair<Key, std::shared_ptr<FontFace> > >::iterator> lruIndex;
+
+    struct MatchKey
+    {
+        std::wstring lowerFamily;
+        int weight, charSet;
+        bool italic;
+        bool operator<(const MatchKey& o) const
+        {
+            if (weight != o.weight) return weight < o.weight;
+            if (charSet != o.charSet) return charSet < o.charSet;
+            if (italic != o.italic) return italic < o.italic;
+            return lowerFamily < o.lowerFamily;
+        }
+    };
+    static const size_t kMaxMatchCacheEntries = 512;
+    std::map<MatchKey, std::pair<bool, FontMatch> > matchCache;
+
+    void TouchLru(const Key& k, const std::shared_ptr<FontFace>& face)
+    {
+        auto it = lruIndex.find(k);
+        if (it != lruIndex.end()) {
+            it->second->second = face;
+            lru.splice(lru.begin(), lru, it->second);
+            return;
+        }
+        lru.emplace_front(k, face);
+        lruIndex[k] = lru.begin();
+        while (lru.size() > kMaxCachedFaces) {
+            lruIndex.erase(lru.back().first);
+            lru.pop_back();
+        }
+    }
+
+    void ClearFaceCaches()
+    {
+        lru.clear();
+        lruIndex.clear();
+        cache.clear();
+        matchCache.clear();
+        missingFamilies.clear();
+    }
 
     /* Fonts supplied by the script itself (an .ass [Fonts] attachment), keyed
      * by lower-cased family name. Looked up before the system provider so an
@@ -1534,6 +1729,8 @@ int FontEngine::RegisterFaces(const unsigned char* bytes, size_t len,
     }
 
     std::lock_guard<std::mutex> g(m_impl->lock);
+    if (!entries.empty())
+        m_impl->ClearFaceCaches();
     for (const Entry& e : entries) {
         for (const std::wstring& name : e.families) {
             const std::wstring key = ToLower(name);
@@ -1764,6 +1961,7 @@ void FontEngine::ClearMemoryFonts()
     m_impl->memoryFamilies.clear();
     m_impl->memoryFullNames.clear();
     m_impl->memoryFamilyOrder.clear();
+    m_impl->ClearFaceCaches();
 }
 
 std::shared_ptr<FontFace> FontEngine::OpenFont(const FontDesc& desc)
@@ -1784,6 +1982,7 @@ std::shared_ptr<FontFace> FontEngine::OpenFontImpl(const FontDesc& desc, bool ex
     auto it = m_impl->cache.find(key);
     if (it != m_impl->cache.end()) {
         if (auto live = it->second.lock()) {
+            m_impl->TouchLru(key, live);
             if (exactOnly && !live->m_impl->exactFamily) return nullptr;
             return live;
         }
@@ -1801,7 +2000,8 @@ std::shared_ptr<FontFace> FontEngine::OpenFontImpl(const FontDesc& desc, bool ex
     if (vertical) family.erase(0, 1);
 
     /* Script-embedded fonts take priority over anything installed. */
-    const Impl::MemoryFont* mem = m_impl->FindMemoryFont(ToLower(family), desc.weight, desc.italic);
+    const std::wstring lowerFamily = ToLower(family);
+    const Impl::MemoryFont* mem = m_impl->FindMemoryFont(lowerFamily, desc.weight, desc.italic);
     if (mem) {
         blob = mem->data ? mem->data : m_impl->LoadBlob(mem->path, mem->faceIndex);
         match.faceIndex = mem->faceIndex;
@@ -1813,8 +2013,20 @@ std::shared_ptr<FontFace> FontEngine::OpenFontImpl(const FontDesc& desc, bool ex
             m_impl->Record(desc, family, mem->data ? "attached" : "font directory",
                            mem->path, true);
     } else {
-        if (!FontProvider::Get().Match(family, desc.weight, desc.italic,
-                                       desc.charSet, &match)) {
+        Impl::MatchKey mk{ lowerFamily, desc.weight, desc.charSet, desc.italic };
+        auto mit = m_impl->matchCache.find(mk);
+        bool matched = false;
+        if (mit != m_impl->matchCache.end()) {
+            matched = mit->second.first;
+            match = mit->second.second;
+        } else {
+            matched = FontProvider::Get().Match(family, desc.weight, desc.italic,
+                                                desc.charSet, &match);
+            if (m_impl->matchCache.size() >= Impl::kMaxMatchCacheEntries)
+                m_impl->matchCache.clear();
+            m_impl->matchCache.emplace(std::move(mk), std::make_pair(matched, match));
+        }
+        if (!matched) {
             if (!exactOnly) m_impl->Record(desc, family, "missing", std::string(), false);
             return nullptr;
         }
@@ -1827,7 +2039,10 @@ std::shared_ptr<FontFace> FontEngine::OpenFontImpl(const FontDesc& desc, bool ex
     if (!blob) return nullptr;
 
     std::shared_ptr<FontFace> face = Build(desc, match, blob, fromMemory, vertical);
-    if (face) m_impl->cache[key] = face;
+    if (face) {
+        m_impl->cache[key] = face;
+        m_impl->TouchLru(key, face);
+    }
     return face;
 }
 
@@ -2003,17 +2218,25 @@ bool NeedsNoFallback(uint32_t cp)
 
 } // namespace
 
-void FontFace::PrepareFallbacks(const wchar_t* str, int len) const
+bool FontFace::PrepareFallbacks(const wchar_t* str, int len) const
 {
     std::vector<uint32_t> missing;
+    bool anyFallback = false;
     {
         std::lock_guard<std::mutex> lib(Library::Get().lock);
-        std::lock_guard<std::mutex> fb(m_fallbackLock);
+        bool lockedFb = false;
+        std::unique_lock<std::mutex> fb(m_fallbackLock, std::defer_lock);
         int i = 0;
         while (i < len) {
             const uint32_t cp = NextCodePoint(str, len, i);
-            if (NeedsNoFallback(cp) || m_impl->GlyphIndex(cp) != 0) continue;
-            if (m_fallbacks.count(cp)) continue;
+            if (m_impl->GlyphIndex(cp) != 0) continue;
+            if (!lockedFb) { fb.lock(); lockedFb = true; }
+            auto it = m_fallbacks.find(cp);
+            if (it != m_fallbacks.end()) {
+                if (it->second.face) anyFallback = true;
+                continue;
+            }
+            if (NeedsNoFallback(cp)) continue;
             if (std::find(missing.begin(), missing.end(), cp) == missing.end())
                 missing.push_back(cp);
         }
@@ -2024,9 +2247,11 @@ void FontFace::PrepareFallbacks(const wchar_t* str, int len) const
     for (uint32_t cp : missing) {
         Fallback f;
         f.face = FontEngine::Get().FindFallback(m_desc, m_impl->emSize, cp, &f.glyph);
+        if (f.face) anyFallback = true;
         std::lock_guard<std::mutex> fb(m_fallbackLock);
         m_fallbacks.emplace(cp, f);
     }
+    return anyFallback;
 }
 
 bool FontFace::RunUsesFallback(const wchar_t* str, int len) const
@@ -2152,11 +2377,17 @@ std::shared_ptr<FontFace> FontEngine::FindFallback(const FontDesc& base, int bas
         std::lock_guard<std::mutex> g(m_impl->lock);
         const Impl::Key key = Impl::MakeKey(d);
         auto it = m_impl->cache.find(key);
-        if (it != m_impl->cache.end()) f = it->second.lock();
+        if (it != m_impl->cache.end()) {
+            f = it->second.lock();
+            if (f) m_impl->TouchLru(key, f);
+        }
         if (!f) {
             std::shared_ptr<FontData> blob = m_impl->LoadBlob(match.path, match.faceIndex);
             if (blob) f = Build(d, match, blob, false, vertical);
-            if (f) m_impl->cache[key] = f;
+            if (f) {
+                m_impl->cache[key] = f;
+                m_impl->TouchLru(key, f);
+            }
         }
     }
     if (unsigned gi = covers(f)) {

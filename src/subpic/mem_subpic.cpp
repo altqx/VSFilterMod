@@ -315,10 +315,23 @@ SubPicDesc& MemSubPic::Lock()
     // ClearDirtyRect(0xFF000000)
     if (!m_rcDirty.IsRectEmpty()) {
         BYTE* p = (BYTE*)m_spd.bits + m_spd.pitch * m_rcDirty.top + m_rcDirty.left * 4;
-        for (int j = 0, h = m_rcDirty.Height(); j < h; j++, p += m_spd.pitch) {
+        const int w = m_rcDirty.Width();
+        const int h = m_rcDirty.Height();
+#if defined(VSFM_HAVE_SSE2)
+        const __m128i kClear = _mm_set1_epi32((int)0xFF000000u);
+        for (int j = 0; j < h; j++, p += m_spd.pitch) {
             DWORD* row = (DWORD*)p;
-            for (int x = 0, w = m_rcDirty.Width(); x < w; x++) row[x] = 0xFF000000u;
+            int x = 0;
+            for (; x + 4 <= w; x += 4)
+                _mm_storeu_si128((__m128i*)(row + x), kClear);
+            for (; x < w; x++) row[x] = 0xFF000000u;
         }
+#else
+        for (int j = 0; j < h; j++, p += m_spd.pitch) {
+            DWORD* row = (DWORD*)p;
+            for (int x = 0; x < w; x++) row[x] = 0xFF000000u;
+        }
+#endif
         m_rcDirty.SetRectEmpty();
     }
     return m_spd;

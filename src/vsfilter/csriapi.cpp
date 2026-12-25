@@ -198,13 +198,20 @@ CSRIAPI int csri_request_fmt(csri_inst *inst, const struct csri_fmt *fmt)
  * the frame's own alpha. So a cleared frame (alpha 0) gets the subtitles' colour
  * and coverage, an opaque one ends as BGR_ would have drawn it, and pixels
  * nothing was drawn on are left as they are. */
-static void LaySurfaceOverBgra(DWORD *surface, int w, int h, BYTE *frame, ptrdiff_t stride)
+static void LaySurfaceOverBgra(DWORD *surface, int w, int h, BYTE *frame, ptrdiff_t stride, const CRect& bbox)
 {
-    for(int y = 0; y < h; y++)
+    int x0 = std::max<int>(0, bbox.left);
+    int y0 = std::max<int>(0, bbox.top);
+    int x1 = std::min<int>(w, bbox.right);
+    int y1 = std::min<int>(h, bbox.bottom);
+    if(x0 >= x1 || y0 >= y1)
+        return;
+
+    for(int y = y0; y < y1; y++)
     {
         DWORD *s = surface + (size_t)y * w;
-        BYTE *d = frame + y * stride;
-        for(int x = 0; x < w; x++, d += 4)
+        BYTE *d = frame + y * stride + (size_t)x0 * 4;
+        for(int x = x0; x < x1; x++, d += 4)
         {
             DWORD p = s[x];
             if(p == 0xff000000)
@@ -311,7 +318,7 @@ static void Render(csri_inst *inst, struct csri_frame *frame, double time)
     inst->rts->Render(spd, (REFERENCE_TIME)(time * 10000000), arbitrary_framerate, rendered_bbox);
 
     if(inst->pixfmt == CSRI_F_BGRA)
-        LaySurfaceOverBgra(inst->surface, spd.w, spd.h, frame->planes[0], frame->strides[0]);
+        LaySurfaceOverBgra(inst->surface, spd.w, spd.h, frame->planes[0], frame->strides[0], rendered_bbox);
 }
 
 CSRIAPI void csri_render(csri_inst *inst, struct csri_frame *frame, double time)
