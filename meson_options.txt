@@ -14,3 +14,6 @@ option('avisynth', type : 'boolean', value : true,
 
 option('vapoursynth', type : 'boolean', value : true,
     description : 'Include the VapourSynth entry point (vsfm.TextSubMod) in the plugin')
+
+option('directshow', type : 'feature', value : 'auto',
+    description : 'Include the Windows DirectShow filter (DirectVobSub) in vsfiltermod.dll (MSVC only)')

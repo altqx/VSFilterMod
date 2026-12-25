@@ -1,0 +1,2 @@
+#include "@VERSION_RC@"
+#include "@DSHOW_RC@"

@@ -24,6 +24,8 @@
 #include "../compat/vsfm_compat.h"
 #include "VobSubImage.h"
 
+#include <cstdint>
+#include <memory>
 #include <vector>
 
 #define VOBSUBIDXVER 7
@@ -109,8 +111,51 @@ public:
     bool Open(CString fn);
     void Close();
 
+    const CString& GetTitle() const { return m_title; }
+    int GetStreamCount() const;
+    int GetStream() const;
+    bool SetStream(int iStream);
+    bool GetStreamName(int iStream, CString& name) const;
+
+    size_t GetStartPosition(REFERENCE_TIME rt);
+    size_t GetNext(size_t pos);
+    REFERENCE_TIME GetStart(size_t pos);
+    REFERENCE_TIME GetStop(size_t pos);
+
     /* The interval [start, stop) of the picture shown at rt (100 ns units),
      * false when none is. */
     bool GetInterval(REFERENCE_TIME rt, REFERENCE_TIME& start, REFERENCE_TIME& stop);
+    bool Render(SubPicDesc& spd, REFERENCE_TIME rt, RECT& bbox);
+};
+
+class CVobSubStream : public CVobSubSettings
+{
+    CString m_name;
+    CCritSec m_csSubPics;
+
+    struct SubPic
+    {
+        uint64_t id;
+        REFERENCE_TIME tStart, tStop;
+        std::vector<BYTE> data;
+    };
+    std::vector<std::unique_ptr<SubPic>> m_subpics;
+    uint64_t m_nextId;
+    uint64_t m_decodedId;
+
+public:
+    CVobSubStream();
+    ~CVobSubStream();
+
+    void Open(CString name, const BYTE* pData, int len);
+    void Add(REFERENCE_TIME tStart, REFERENCE_TIME tStop, const BYTE* pData, int len);
+    void RemoveAll();
+
+    const CString& GetName() const { return m_name; }
+
+    size_t GetStartPosition(REFERENCE_TIME rt);
+    size_t GetNext(size_t pos);
+    REFERENCE_TIME GetStart(size_t pos);
+    REFERENCE_TIME GetStop(size_t pos);
     bool Render(SubPicDesc& spd, REFERENCE_TIME rt, RECT& bbox);
 };

@@ -855,6 +855,104 @@ int CVobSubFile::GetFrameIdxByTimeStamp(__int64 time)
 
 //
 
+int CVobSubFile::GetStreamCount() const
+{
+    int count = 0;
+    for(ptrdiff_t i = 0; i < 32; i++)
+        if(m_langs[i].subpos.GetCount()) count++;
+    return count;
+}
+
+int CVobSubFile::GetStream() const
+{
+    int stream = 0;
+    for(ptrdiff_t i = 0; i < m_iLang && i < 32; i++)
+        if(!m_langs[i].subpos.IsEmpty()) stream++;
+    return stream;
+}
+
+bool CVobSubFile::SetStream(int iStream)
+{
+    if(iStream < 0) return false;
+    for(ptrdiff_t i = 0; i < 32; i++)
+    {
+        if(m_langs[i].subpos.IsEmpty())
+            continue;
+        if(iStream-- == 0)
+        {
+            m_iLang = (int)i;
+            m_img.Invalidate();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CVobSubFile::GetStreamName(int iStream, CString& name) const
+{
+    if(iStream < 0) return false;
+    for(ptrdiff_t i = 0; i < 32; i++)
+    {
+        if(m_langs[i].subpos.IsEmpty())
+            continue;
+        if(iStream-- == 0)
+        {
+            name = m_langs[i].alt;
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t CVobSubFile::GetStartPosition(REFERENCE_TIME rt)
+{
+    if(m_iLang < 0 || m_iLang >= 32)
+        return 0;
+
+    rt /= 10000;
+    int i = GetFrameIdxByTimeStamp(rt);
+    if(i < 0) i = 0;
+
+    const int count = (int)m_langs[m_iLang].subpos.GetCount();
+    while(i < count)
+    {
+        if(GetFrame(i) && rt < (m_img.start + m_img.delay))
+            return (size_t)(i + 1);
+        i++;
+    }
+
+    return 0;
+}
+
+size_t CVobSubFile::GetNext(size_t pos)
+{
+    if(pos == 0 || m_iLang < 0 || m_iLang >= 32)
+        return 0;
+
+    const int count = (int)m_langs[m_iLang].subpos.GetCount();
+    for(int i = (int)pos; i < count; i++)
+    {
+        if(GetFrame(i))
+            return (size_t)(i + 1);
+    }
+
+    return 0;
+}
+
+REFERENCE_TIME CVobSubFile::GetStart(size_t pos)
+{
+    if(pos == 0) return 0;
+    int i = (int)pos - 1;
+    return GetFrame(i) ? 10000LL * m_img.start : 0;
+}
+
+REFERENCE_TIME CVobSubFile::GetStop(size_t pos)
+{
+    if(pos == 0) return 0;
+    int i = (int)pos - 1;
+    return GetFrame(i) ? 10000LL * (m_img.start + m_img.delay) : 0;
+}
+
 bool CVobSubFile::GetInterval(REFERENCE_TIME rt, REFERENCE_TIME& start, REFERENCE_TIME& stop)
 {
     rt /= 10000;
@@ -1126,6 +1224,269 @@ bool CVobSubSettings::Render(SubPicDesc& spd, RECT& bbox)
     r &= CRect(CPoint(0, 0), CSize(spd.w, spd.h));
     bbox = r;
     return(!r.IsRectEmpty());
+}
+
+//
+// CVobSubStream
+//
+
+CVobSubStream::CVobSubStream()
+    : m_nextId(0)
+    , m_decodedId(0)
+{
+}
+
+CVobSubStream::~CVobSubStream()
+{
+}
+
+void CVobSubStream::Open(CString name, const BYTE* pData, int len)
+{
+    CAutoLock cAutoLock(&m_csSubPics);
+
+    InitSettings();
+    m_subpics.clear();
+    m_img.Invalidate();
+    m_decodedId = 0;
+    m_name = name;
+
+    if(!pData || len <= 0)
+        return;
+
+    CAtlList<CString> lines;
+    Explode(CString(CStringA((const char*)pData, len)), lines, '\n');
+    while(lines.GetCount())
+    {
+        CString line = lines.RemoveHead().Trim();
+        if(line.IsEmpty() || line[0] == _T('#'))
+            continue;
+
+        CAtlList<CString> sl;
+        Explode(line, sl, ':', 2);
+        if(sl.GetCount() != 2) continue;
+        CString key = sl.GetHead().Trim().MakeLower();
+        CString value = sl.GetTail().Trim();
+
+        if(key == _T("size"))
+        {
+            int x = 0, y = 0;
+            if(_stscanf(value, _T("%dx%d"), &x, &y) == 2 || _stscanf(value, _T("%dx %d"), &x, &y) == 2)
+                m_size = CSize(x, y);
+        }
+        else if(key == _T("org"))
+        {
+            if(_stscanf(value, _T("%d, %d"), &m_x, &m_y) == 2 || _stscanf(value, _T("%d,%d"), &m_x, &m_y) == 2)
+                m_org = CPoint(m_x, m_y);
+        }
+        else if(key == _T("scale"))
+        {
+            _stscanf(value, _T("%d%%, %d%%"), &m_scale_x, &m_scale_y);
+        }
+        else if(key == _T("alpha"))
+        {
+            _stscanf(value, _T("%d%%"), &m_alpha);
+        }
+        else if(key == _T("smooth"))
+        {
+            CString v = value;
+            v.MakeUpper();
+            m_fSmooth =
+                v == _T("0") || v == _T("OFF") ? 0 :
+                v == _T("1") || v == _T("ON") ? 1 :
+                v == _T("2") || v == _T("OLD") ? 2 :
+                0;
+        }
+        else if(key == _T("align"))
+        {
+            CString v = value;
+            v.MakeUpper();
+            CAtlList<CString> toks;
+            Explode(v, toks, ' ');
+            if(toks.GetCount() == 4)
+            {
+                POSITION p = toks.GetHeadPosition();
+                toks.GetNext(p);
+                toks.RemoveAt(p);
+            }
+            if(toks.GetCount() == 3)
+            {
+                m_fAlign = toks.RemoveHead() == _T("ON");
+                CString hor = toks.GetHead(), ver = toks.GetTail();
+                m_alignhor = hor == _T("LEFT") ? 0 : hor == _T("CENTER") ? 1 : hor == _T("RIGHT") ? 2 : 1;
+                m_alignver = ver == _T("TOP") ? 0 : ver == _T("CENTER") ? 1 : ver == _T("BOTTOM") ? 2 : 2;
+            }
+        }
+        else if(key == _T("fade in/out") || key == _T("fadein/out"))
+        {
+            _stscanf(value, _T("%d, %d"), &m_fadein, &m_fadeout);
+        }
+        else if(key == _T("time offset"))
+        {
+            m_toff = (unsigned int)_tcstol(value, NULL, 10);
+        }
+        else if(key == _T("forced subs"))
+        {
+            CString v = value;
+            v.MakeUpper();
+            m_fOnlyShowForcedSubs = (v == _T("1") || v == _T("ON"));
+        }
+        else if(key == _T("palette"))
+        {
+            CAtlList<CString> pals;
+            Explode(value, pals, ',', 16);
+            for(ptrdiff_t i = 0; i < 16 && pals.GetCount(); i++)
+            {
+                unsigned long c = (unsigned long)_tcstol(pals.RemoveHead().Trim(), NULL, 16);
+                m_orgpal[i].rgbBlue = (BYTE)(c & 0xff);
+                m_orgpal[i].rgbGreen = (BYTE)((c >> 8) & 0xff);
+                m_orgpal[i].rgbRed = (BYTE)((c >> 16) & 0xff);
+                m_orgpal[i].rgbReserved = 0;
+            }
+        }
+        else if(key == _T("custom colors"))
+        {
+            CAtlList<CString> parts;
+            CString first = Explode(value, parts, ',', 3);
+            first.MakeUpper();
+            m_fCustomPal = (first == _T("ON") || first == _T("1"));
+            if(parts.GetCount() == 3)
+            {
+                parts.RemoveHead();
+                CAtlList<CString> tridxList, colorsList;
+                Explode(parts.RemoveHead(), tridxList, ':', 2);
+                int tridx = 0;
+                if(tridxList.GetCount() == 2 && tridxList.RemoveHead().Trim().MakeLower() == _T("tridx"))
+                {
+                    CString trs = tridxList.RemoveHead().Trim();
+                    for(int i = 0; i < 4 && i < trs.GetLength(); i++)
+                        tridx |= ((trs[i] == _T('1')) ? 1 : 0) << i;
+                }
+                Explode(parts.RemoveHead(), colorsList, ':', 2);
+                RGBQUAD pal[4];
+                memset(pal, 0, sizeof(pal));
+                if(colorsList.GetCount() == 2 && colorsList.RemoveHead().Trim().MakeLower() == _T("colors"))
+                {
+                    CAtlList<CString> hexes;
+                    Explode(colorsList.RemoveHead(), hexes, ',', 4);
+                    for(ptrdiff_t i = 0; i < 4 && hexes.GetCount(); i++)
+                    {
+                        unsigned long c = (unsigned long)_tcstol(hexes.RemoveHead().Trim(), NULL, 16);
+                        pal[i].rgbBlue = (BYTE)(c & 0xff);
+                        pal[i].rgbGreen = (BYTE)((c >> 8) & 0xff);
+                        pal[i].rgbRed = (BYTE)((c >> 16) & 0xff);
+                        pal[i].rgbReserved = 0;
+                    }
+                }
+                SetCustomPal(pal, tridx);
+            }
+        }
+    }
+}
+
+void CVobSubStream::Add(REFERENCE_TIME tStart, REFERENCE_TIME tStop, const BYTE* pData, int len)
+{
+    if(!pData || len <= 4 || (((pData[0] << 8) | pData[1]) != len))
+        return;
+
+    CVobSubImage vsi;
+    vsi.GetPacketInfo(const_cast<BYTE*>(pData), (pData[0] << 8) | pData[1], (pData[2] << 8) | pData[3]);
+
+    std::unique_ptr<SubPic> p(new SubPic());
+    p->tStart = tStart;
+    p->tStop = vsi.delay > 0 ? (tStart + 10000LL * vsi.delay) : tStop;
+    p->data.assign(pData, pData + len);
+
+    CAutoLock cAutoLock(&m_csSubPics);
+    p->id = ++m_nextId;
+    while(!m_subpics.empty() && m_subpics.back()->tStart >= tStart)
+    {
+        if(m_subpics.back()->id == m_decodedId)
+        {
+            m_decodedId = 0;
+            m_img.Invalidate();
+        }
+        m_subpics.pop_back();
+    }
+    m_subpics.push_back(std::move(p));
+}
+
+void CVobSubStream::RemoveAll()
+{
+    CAutoLock cAutoLock(&m_csSubPics);
+    m_subpics.clear();
+    m_decodedId = 0;
+    m_img.Invalidate();
+}
+
+size_t CVobSubStream::GetStartPosition(REFERENCE_TIME rt)
+{
+    CAutoLock cAutoLock(&m_csSubPics);
+    for(size_t i = m_subpics.size(); i > 0; i--)
+    {
+        const SubPic* sp = m_subpics[i - 1].get();
+        if(sp->tStart <= rt)
+        {
+            if(sp->tStop <= rt)
+                return (i < m_subpics.size()) ? (i + 1) : 0;
+            return i;
+        }
+    }
+    return m_subpics.empty() ? 0 : 1;
+}
+
+size_t CVobSubStream::GetNext(size_t pos)
+{
+    CAutoLock cAutoLock(&m_csSubPics);
+    if(pos == 0 || pos >= m_subpics.size())
+        return 0;
+    return pos + 1;
+}
+
+REFERENCE_TIME CVobSubStream::GetStart(size_t pos)
+{
+    CAutoLock cAutoLock(&m_csSubPics);
+    if(pos == 0 || pos > m_subpics.size())
+        return 0;
+    return m_subpics[pos - 1]->tStart;
+}
+
+REFERENCE_TIME CVobSubStream::GetStop(size_t pos)
+{
+    CAutoLock cAutoLock(&m_csSubPics);
+    if(pos == 0 || pos > m_subpics.size())
+        return 0;
+    return m_subpics[pos - 1]->tStop;
+}
+
+bool CVobSubStream::Render(SubPicDesc& spd, REFERENCE_TIME rt, RECT& bbox)
+{
+    if(spd.bpp != 32)
+        return false;
+
+    CAutoLock cAutoLock(&m_csSubPics);
+    for(size_t i = m_subpics.size(); i > 0; i--)
+    {
+        SubPic* sp = m_subpics[i - 1].get();
+        if(sp->tStart <= rt && rt < sp->tStop)
+        {
+            if(m_decodedId != sp->id)
+            {
+                BYTE* pData = sp->data.data();
+                if(!m_img.Decode(
+                       pData, (pData[0] << 8) | pData[1], (pData[2] << 8) | pData[3],
+                       m_fCustomPal, m_tridx, m_orgpal, m_cuspal, true))
+                    return false;
+                m_decodedId = sp->id;
+            }
+
+            if(m_fOnlyShowForcedSubs && !m_img.fForced)
+                return false;
+
+            return CVobSubSettings::Render(spd, bbox);
+        }
+    }
+
+    return false;
 }
 
 /////////////////////////////////////////////////////////
