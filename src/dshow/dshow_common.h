@@ -100,7 +100,7 @@ public:
 
     ComPtr& operator=(ComPtr&& o) noexcept
     {
-        if (this != &o) {
+        if (this != std::addressof(o)) {
             Release();
             m_ptr = o.m_ptr;
             o.m_ptr = nullptr;

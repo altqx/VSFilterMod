@@ -30,11 +30,16 @@ STDMETHODIMP CCoreSubStream::NonDelegatingQueryInterface(REFIID riid, void** ppv
     CheckPointer(ppv, E_POINTER);
     *ppv = nullptr;
 
+    if (riid == __uuidof(CCoreSubStream)) {
+        *ppv = static_cast<CCoreSubStream*>(this);
+        AddRef();
+        return S_OK;
+    }
+
     return
         QI(IPersist)
         QI(ISubStream)
         QI(ISubPicProvider)
-        QI(CCoreSubStream)
         __super::NonDelegatingQueryInterface(riid, ppv);
 }
 
