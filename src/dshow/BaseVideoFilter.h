@@ -73,7 +73,7 @@ public:
 
 class CBaseVideoInputPin : public CTransformInputPin
 {
-    CBaseVideoInputAllocator* m_pAllocator;
+    vsfm_dshow::ComPtr<CBaseVideoInputAllocator> m_pAllocator;
 
 public:
     CBaseVideoInputPin(LPCTSTR pObjectName, CBaseVideoFilter* pFilter, HRESULT* phr, LPCWSTR pName);

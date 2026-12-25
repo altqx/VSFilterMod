@@ -24,8 +24,8 @@ const struct
 {
     const GUID *pSubtype;
     WORD BitCount;
-    CHAR *pName;
-    WCHAR *wszName;
+    const CHAR *pName;
+    const WCHAR *wszName;
 } BitCountMap[] =  { &MEDIASUBTYPE_RGB1,        1,   "RGB Monochrome",     L"RGB Monochrome",
                      &MEDIASUBTYPE_RGB4,        4,   "RGB VGA",            L"RGB VGA",
                      &MEDIASUBTYPE_RGB8,        8,   "RGB 8",              L"RGB 8",
@@ -196,12 +196,12 @@ int LocateSubtype(const GUID *pSubtype)
 
 STDAPI_(WCHAR *) GetSubtypeNameW(const GUID *pSubtype)
 {
-    return BitCountMap[LocateSubtype(pSubtype)].wszName;
+    return const_cast<WCHAR *>(BitCountMap[LocateSubtype(pSubtype)].wszName);
 }
 
 STDAPI_(CHAR *) GetSubtypeNameA(const GUID *pSubtype)
 {
-    return BitCountMap[LocateSubtype(pSubtype)].pName;
+    return const_cast<CHAR *>(BitCountMap[LocateSubtype(pSubtype)].pName);
 }
 
 #ifndef GetSubtypeName

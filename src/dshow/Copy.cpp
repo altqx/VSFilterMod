@@ -120,7 +120,7 @@ void Scale2x(const GUID& subtype, BYTE* d, int dpitch, const BYTE* s, int spitch
             }
             d1[0] = d1[1] = s1[0];
         }
-        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch));
+        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch), static_cast<DWORD>(w * 2));
     } else if (subtype == vsfm_guid::MEDIASUBTYPE_NV12) {
         for (int y = 0; y < h; y++) {
             const BYTE* s1 = s + y * spitch;
@@ -145,7 +145,7 @@ void Scale2x(const GUID& subtype, BYTE* d, int dpitch, const BYTE* s, int spitch
                 d1[0] = d1[1] = s1[0];
             }
         }
-        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch));
+        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch), static_cast<DWORD>(w * 2));
     } else if (subtype == vsfm_guid::MEDIASUBTYPE_P010 || subtype == vsfm_guid::MEDIASUBTYPE_P016) {
         for (int y = 0; y < h; y++) {
             const BYTE* s1 = s + y * spitch;
@@ -205,7 +205,7 @@ void Scale2x(const GUID& subtype, BYTE* d, int dpitch, const BYTE* s, int spitch
                 d1[7] = s1[3];
             }
         }
-        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch));
+        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch), static_cast<DWORD>((w >> 1) * 8));
     } else if (subtype == MEDIASUBTYPE_RGB555) {
         for (int y = 0; y < h; y++) {
             const WORD* s1 = reinterpret_cast<const WORD*>(s + y * spitch);
@@ -219,7 +219,7 @@ void Scale2x(const GUID& subtype, BYTE* d, int dpitch, const BYTE* s, int spitch
             }
             d1[0] = d1[1] = s1[0];
         }
-        AvgLines555(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch));
+        AvgLines555(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch), static_cast<DWORD>(w * 4));
     } else if (subtype == MEDIASUBTYPE_RGB565) {
         for (int y = 0; y < h; y++) {
             const WORD* s1 = reinterpret_cast<const WORD*>(s + y * spitch);
@@ -233,7 +233,7 @@ void Scale2x(const GUID& subtype, BYTE* d, int dpitch, const BYTE* s, int spitch
             }
             d1[0] = d1[1] = s1[0];
         }
-        AvgLines565(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch));
+        AvgLines565(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch), static_cast<DWORD>(w * 4));
     } else if (subtype == MEDIASUBTYPE_RGB24) {
         for (int y = 0; y < h; y++) {
             const BYTE* s1 = s + y * spitch;
@@ -248,7 +248,7 @@ void Scale2x(const GUID& subtype, BYTE* d, int dpitch, const BYTE* s, int spitch
             d1[1] = d1[4] = s1[1];
             d1[2] = d1[5] = s1[2];
         }
-        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch));
+        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch), static_cast<DWORD>(w * 6));
     } else if (subtype == MEDIASUBTYPE_RGB32 || subtype == MEDIASUBTYPE_ARGB32) {
         for (int y = 0; y < h; y++) {
             const BYTE* s1 = s + y * spitch;
@@ -263,7 +263,7 @@ void Scale2x(const GUID& subtype, BYTE* d, int dpitch, const BYTE* s, int spitch
             std::memcpy(d1, s1, 4);
             std::memcpy(d1 + 4, s1, 4);
         }
-        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch));
+        AvgLines8(d, static_cast<DWORD>(h * 2), static_cast<DWORD>(dpitch), static_cast<DWORD>(w * 8));
     }
 }
 
@@ -273,9 +273,15 @@ HRESULT CDirectVobSubFilter::Copy(BYTE* pSub, BYTE* pIn, SIZE sub, SIZE in, int 
                                   const GUID& subtype, DWORD black, bool fInterleavedChroma)
 {
     int wIn = in.cx, hIn = in.cy;
-    const int pitchIn = (wIn * bpp) >> 3;
     const int wSub = sub.cx, hSub = sub.cy;
-    const int pitchSub = (wSub * bpp) >> 3;
+    if (wIn <= 0 || hIn <= 0 || wSub <= 0 || hSub <= 0)
+        return NOERROR;
+
+    const bool isRgb = (subtype == MEDIASUBTYPE_RGB32 || subtype == MEDIASUBTYPE_ARGB32
+                        || subtype == MEDIASUBTYPE_RGB24 || subtype == MEDIASUBTYPE_RGB565
+                        || subtype == MEDIASUBTYPE_RGB555);
+    const int pitchIn = isRgb ? ((((wIn * bpp) >> 3) + 3) & ~3) : ((wIn * bpp) >> 3);
+    const int pitchSub = isRgb ? ((((wSub * bpp) >> 3) + 3) & ~3) : ((wSub * bpp) >> 3);
     const bool fScale2x = (wIn * 2 <= wSub);
 
     if (fScale2x) {
@@ -283,18 +289,23 @@ HRESULT CDirectVobSubFilter::Copy(BYTE* pSub, BYTE* pIn, SIZE sub, SIZE in, int 
         hIn <<= 1;
     }
 
-    const int left = ((wSub - wIn) >> 1) & ~1;
-    const int mid = wIn;
-    const int right = left + ((wSub - wIn) & 1);
+    int srcLeftPx = 0;
+    int copyW = wIn;
+    if (wIn > wSub) {
+        srcLeftPx = ((wIn - wSub) >> 1) & ~1;
+        copyW = wSub;
+    }
 
+    const int left = (wSub > copyW) ? (((wSub - copyW) >> 1) & ~1) : 0;
     const int dpLeft = (left * bpp) >> 3;
-    const int dpMid = (mid * bpp) >> 3;
-    const int dpRight = (right * bpp) >> 3;
+    const int dpMid = (copyW * bpp) >> 3;
+    const int dpRight = pitchSub - dpLeft - dpMid;
+    const int spLeft = (srcLeftPx * bpp) >> 3;
 
     int i = 0;
     int j = (hSub - hIn) >> 1;
     for (; i < j; i++, pSub += pitchSub)
-        memsetd(pSub, black, dpLeft + dpMid + dpRight);
+        memsetd(pSub, black, pitchSub);
 
     j += hIn;
     if (hIn > hSub)
@@ -302,28 +313,37 @@ HRESULT CDirectVobSubFilter::Copy(BYTE* pSub, BYTE* pIn, SIZE sub, SIZE in, int 
 
     const int k = (std::min)(j, hSub);
     if (fScale2x) {
-        Scale2x(subtype, pSub + dpLeft, pitchSub, pIn, pitchIn, in.cx, (k - i) >> 1, fInterleavedChroma);
-        for (; i < k; i++, pIn += pitchIn, pSub += pitchSub) {
+        const int scaledRows = ((k - i) >> 1) * 2;
+        Scale2x(subtype, pSub + dpLeft, pitchSub, pIn, pitchIn, in.cx, scaledRows >> 1, fInterleavedChroma);
+        for (int r = 0; r < scaledRows; r++, i++, pSub += pitchSub) {
             memsetd(pSub, black, dpLeft);
             memsetd(pSub + dpLeft + dpMid, black, dpRight);
         }
     } else {
         for (; i < k; i++, pIn += pitchIn, pSub += pitchSub) {
             memsetd(pSub, black, dpLeft);
-            std::memcpy(pSub + dpLeft, pIn, static_cast<size_t>(dpMid));
+            std::memcpy(pSub + dpLeft, pIn + spLeft, static_cast<size_t>(dpMid));
             memsetd(pSub + dpLeft + dpMid, black, dpRight);
         }
     }
 
     for (; i < hSub; i++, pSub += pitchSub)
-        memsetd(pSub, black, dpLeft + dpMid + dpRight);
+        memsetd(pSub, black, pitchSub);
 
     return NOERROR;
 }
 
 void CDirectVobSubFilter::PrintMessages(BYTE* pOut)
 {
-    if (!m_fOSD || !m_hdc || !m_hbm)
+    bool showOsd = false, mediaFpsEnabled = false;
+    double mediaFps = 25.0;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        showOsd = m_fOSD;
+        mediaFpsEnabled = m_fMediaFPSEnabled;
+        mediaFps = m_MediaFPS;
+    }
+    if (!showOsd || !m_hdc || !m_hbm)
         return;
 
     const GUID& subtype = m_pOutput->CurrentMediaType().subtype;
@@ -334,7 +354,7 @@ void CDirectVobSubFilter::PrintMessages(BYTE* pOut)
     swprintf_s(buf, L"in: %dx%d %ls\nout: %dx%d %ls\nfps: %.3f, time: %d ms",
                m_w, m_h, Subtype2String(m_pInput->CurrentMediaType().subtype).c_str(),
                bihOut.biWidth, std::abs(bihOut.biHeight), Subtype2String(subtype).c_str(),
-               m_fMediaFPSEnabled ? m_MediaFPS : std::fabs(m_fps),
+               mediaFpsEnabled ? mediaFps : std::fabs(m_fps),
                static_cast<int>(CalcCurrentTime() / 10000));
 
     int ycbcrMatrix = YCbCrMatrix_BT601;

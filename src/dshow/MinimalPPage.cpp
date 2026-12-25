@@ -115,11 +115,6 @@ void CDVSMinimalPPage::BrowseSubtitleFile()
 
     if (GetOpenFileNameW(&ofn)) {
         SetDlgItemTextW(m_Dlg, IDC_SUB_FILE_EDIT, path);
-        if (m_pDVS && SUCCEEDED(m_pDVS->put_FileName(path))) {
-            m_bInitializing = true;
-            RefreshTracks();
-            m_bInitializing = false;
-        }
         SetDirty();
     }
 }
@@ -130,21 +125,33 @@ HRESULT CDVSMinimalPPage::OnActivate()
     return S_OK;
 }
 
+HRESULT CDVSMinimalPPage::OnDeactivate()
+{
+    m_Dlg = nullptr;
+    return S_OK;
+}
+
 HRESULT CDVSMinimalPPage::OnApplyChanges()
 {
-    if (!m_Dlg || !m_pDVS)
+    if (!m_hwnd || !m_Dlg || !IsWindow(m_Dlg) || !m_pDVS)
         return E_UNEXPECTED;
 
     wchar_t fn[MAX_PATH] = {};
     GetDlgItemTextW(m_Dlg, IDC_SUB_FILE_EDIT, fn, MAX_PATH);
     wchar_t curFn[MAX_PATH] = {};
     m_pDVS->get_FileName(curFn);
-    if (_wcsicmp(fn, curFn) != 0)
-        m_pDVS->put_FileName(fn);
-
-    LRESULT sel = SendDlgItemMessageW(m_Dlg, IDC_TRACK_COMBO, CB_GETCURSEL, 0, 0);
-    if (sel != CB_ERR)
-        m_pDVS->put_SelectedLanguage(static_cast<int>(sel));
+    if (_wcsicmp(fn, curFn) != 0) {
+        HRESULT hr = m_pDVS->put_FileName(fn);
+        if (FAILED(hr))
+            return hr;
+        m_bInitializing = true;
+        RefreshTracks();
+        m_bInitializing = false;
+    } else {
+        LRESULT sel = SendDlgItemMessageW(m_Dlg, IDC_TRACK_COMBO, CB_GETCURSEL, 0, 0);
+        if (sel != CB_ERR)
+            m_pDVS->put_SelectedLanguage(static_cast<int>(sel));
+    }
 
     BOOL translated = FALSE;
     int delay = static_cast<int>(GetDlgItemInt(m_Dlg, IDC_DELAY_EDIT, &translated, TRUE));

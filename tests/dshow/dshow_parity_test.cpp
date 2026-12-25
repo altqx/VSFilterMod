@@ -1023,6 +1023,27 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
 
+    // Preserve host ExtendPicture registry settings across the test run.
+    struct ExtendPictureGuard {
+        ComPtr<IDirectVobSub> dvs;
+        bool saved = false;
+        int hor = 0, ver = 0, resx2 = 2, minw = 384, minh = 288;
+        explicit ExtendPictureGuard(const LoadedDll& d)
+        {
+            ComPtr<IBaseFilter> f;
+            if (SUCCEEDED(d.CreateObject(CLSID_DirectVobSubFilter, f)) && f) {
+                dvs = f.As<IDirectVobSub>();
+                if (dvs && SUCCEEDED(dvs->get_ExtendPicture(&hor, &ver, &resx2, &minw, &minh)))
+                    saved = true;
+            }
+        }
+        ~ExtendPictureGuard()
+        {
+            if (saved && dvs)
+                dvs->put_ExtendPicture(hor, ver, resx2, minw, minh);
+        }
+    } regGuard(dll);
+
     bool ok = true;
     ok = TestComRegistrationAndInterfaces(dll) && ok;
     ok = TestCsriByteParity(dll, argv[2]) && ok;

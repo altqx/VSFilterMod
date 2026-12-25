@@ -199,7 +199,12 @@ HRESULT CDirectVobSubFilter::Transform(IMediaSample* pIn)
         m_tPrev = m_pInput->CurrentStartTime() + static_cast<REFERENCE_TIME>(dRate * rtStart);
 
         REFERENCE_TIME rtAvgTimePerFrame = rtStop - rtStart;
-        if (auto pSC2 = m_pSubClock.As<ISubClock2>()) {
+        ComPtr<ISubClock> subClock;
+        {
+            CAutoLock propsLock(&m_propsLock);
+            subClock = m_pSubClock;
+        }
+        if (auto pSC2 = subClock.As<ISubClock2>()) {
             REFERENCE_TIME rt = 0;
             if (pSC2->GetAvgTimePerFrame(&rt) == S_OK && rt > 0)
                 rtAvgTimePerFrame = rt;
@@ -208,10 +213,11 @@ HRESULT CDirectVobSubFilter::Transform(IMediaSample* pIn)
             m_fps = 10000000.0 / rtAvgTimePerFrame / dRate;
     }
 
+    const REFERENCE_TIME rtNow = CalcCurrentTime();
     {
         CAutoLock cAutoLock(&m_csQueueLock);
         if (m_pSubPicQueue) {
-            m_pSubPicQueue->SetTime(CalcCurrentTime());
+            m_pSubPicQueue->SetTime(rtNow);
             m_pSubPicQueue->SetFPS(m_fps);
         }
     }
@@ -282,18 +288,25 @@ HRESULT CDirectVobSubFilter::Transform(IMediaSample* pIn)
     const bool fInputFlipped = bihIn.biHeight >= 0 && bihIn.biCompression <= 3;
     const bool fOutputFlipped = bihOut.biHeight >= 0 && bihOut.biCompression <= 3;
 
+    bool flipPic = false, flipSub = false;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        flipPic = m_fFlipPicture;
+        flipSub = m_fFlipSubtitles;
+    }
+
     bool fFlip = (fInputFlipped != fOutputFlipped);
-    if (m_fFlipPicture) fFlip = !fFlip;
+    if (flipPic) fFlip = !fFlip;
     if (m_fMSMpeg4Fix) fFlip = !fFlip;
 
     bool fFlipSub = fOutputFlipped;
-    if (m_fFlipSubtitles) fFlipSub = !fFlipSub;
+    if (flipSub) fFlipSub = !fFlipSub;
 
     {
         CAutoLock cAutoLock(&m_csQueueLock);
         if (m_pSubPicQueue) {
             ComPtr<ISubPic> pSubPic;
-            if (m_pSubPicQueue->LookupSubPic(CalcCurrentTime(), pSubPic) && pSubPic) {
+            if (m_pSubPicQueue->LookupSubPic(rtNow, pSubPic) && pSubPic) {
                 RECT r = {0, 0, 0, 0};
                 pSubPic->GetDirtyRect(&r);
                 if (fFlip ^ fFlipSub)
@@ -315,6 +328,7 @@ CBasePin* CDirectVobSubFilter::GetPin(int n)
     if (n < __super::GetPinCount())
         return __super::GetPin(n);
     n -= __super::GetPinCount();
+    CAutoLock cAutoLock(&m_csQueueLock);
     if (n >= 0 && n < static_cast<int>(m_pTextInput.size()))
         return m_pTextInput[static_cast<size_t>(n)];
     return nullptr;
@@ -322,6 +336,7 @@ CBasePin* CDirectVobSubFilter::GetPin(int n)
 
 int CDirectVobSubFilter::GetPinCount()
 {
+    CAutoLock cAutoLock(&m_csQueueLock);
     return __super::GetPinCount() + static_cast<int>(m_pTextInput.size());
 }
 
@@ -407,7 +422,14 @@ HRESULT CDirectVobSubFilter::StartStreaming()
 {
     m_fLoading = false;
     InitSubPicQueue();
-    put_MediaFPS(m_fMediaFPSEnabled, m_MediaFPS);
+    bool fpsEnabled = false;
+    double mediaFps = 25.0;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        fpsEnabled = m_fMediaFPSEnabled;
+        mediaFps = m_MediaFPS;
+    }
+    put_MediaFPS(fpsEnabled, mediaFps);
     return __super::StartStreaming();
 }
 
@@ -425,19 +447,27 @@ HRESULT CDirectVobSubFilter::NewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tS
 
 REFERENCE_TIME CDirectVobSubFilter::CalcCurrentTime()
 {
-    REFERENCE_TIME rt = m_pSubClock ? m_pSubClock->GetTime() : static_cast<REFERENCE_TIME>(m_tPrev);
-    return (rt - 10000LL * m_SubtitleDelay) * m_SubtitleSpeedMul / m_SubtitleSpeedDiv;
+    ComPtr<ISubClock> subClock;
+    int delay = 0, mul = 1000, div = 1000;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        subClock = m_pSubClock;
+        delay = m_SubtitleDelay;
+        mul = m_SubtitleSpeedMul;
+        div = m_SubtitleSpeedDiv > 0 ? m_SubtitleSpeedDiv : 1000;
+    }
+    REFERENCE_TIME rt = subClock ? subClock->GetTime() : static_cast<REFERENCE_TIME>(m_tPrev);
+    return (rt - 10000LL * delay) * mul / div;
 }
 
 void CDirectVobSubFilter::InitSubPicQueue()
 {
+    CAutoLock receiveLock(&m_csReceive);
     CAutoLock cAutoLock(&m_csQueueLock);
 
     m_pSubPicQueue = nullptr;
     if (m_w <= 0 || m_h <= 0)
         return;
-
-    m_pTempPicBuff.assign(static_cast<size_t>(4) * m_w * m_h, 0);
 
     const GUID& subtype = m_pInput->CurrentMediaType().subtype;
     BITMAPINFOHEADER bihIn;
@@ -455,12 +485,20 @@ void CDirectVobSubFilter::InitSubPicQueue()
     else if (subtype == MEDIASUBTYPE_RGB565) m_spd.type = MSP_RGB16;
     else if (subtype == MEDIASUBTYPE_RGB555) m_spd.type = MSP_RGB15;
 
+    const bool isRgb = (m_spd.type == MSP_RGB32 || m_spd.type == MSP_RGB24
+                        || m_spd.type == MSP_RGB16 || m_spd.type == MSP_RGB15);
     m_spd.w = m_w;
     m_spd.h = m_h;
     m_spd.bpp = (m_spd.type == MSP_YV12 || m_spd.type == MSP_IYUV || m_spd.type == MSP_NV12) ? 8
               : (m_spd.type == MSP_P010 || m_spd.type == MSP_P016) ? 16
               : bihIn.biBitCount;
-    m_spd.pitch = (m_spd.w * m_spd.bpp) >> 3;
+    m_spd.pitch = isRgb ? ((((m_spd.w * m_spd.bpp) >> 3) + 3) & ~3)
+                        : ((m_spd.w * m_spd.bpp) >> 3);
+
+    const size_t minBytes = (std::max)(
+        static_cast<size_t>(4) * static_cast<size_t>(m_w) * static_cast<size_t>(m_h),
+        static_cast<size_t>(m_spd.pitch) * static_cast<size_t>(m_h) * 2);
+    m_pTempPicBuff.assign(minBytes, 0);
     m_spd.bits = m_pTempPicBuff.data();
 
     SIZE maxSz = {m_w, m_h};
@@ -483,8 +521,14 @@ void CDirectVobSubFilter::InitSubPicQueue()
     };
     pAlloc->SetCurVidRect(vidrect);
 
+    bool doPreBuffering = false;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        doPreBuffering = m_fDoPreBuffering;
+    }
+
     HRESULT hr = S_OK;
-    if (m_fDoPreBuffering)
+    if (doPreBuffering)
         m_pSubPicQueue = new CSubPicQueue(10, FALSE, pAlloc.Get(), &hr);
     else
         m_pSubPicQueue = new CSubPicQueueNoThread(pAlloc.Get(), &hr);
@@ -649,7 +693,12 @@ STDMETHODIMP CDirectVobSubFilter::Enable(long lIndex, DWORD dwFlags)
     } else if (i == nLangs && !m_fLoading) {
         put_HideSubtitles(true);
     } else if ((i == nLangs + 1 || i == nLangs + 2) && !m_fLoading) {
-        put_Flip(i == nLangs + 2, m_fFlipSubtitles);
+        bool flipSub = false;
+        {
+            CAutoLock propsLock(&m_propsLock);
+            flipSub = m_fFlipSubtitles;
+        }
+        put_Flip(i == nLangs + 2, flipSub);
     }
 
     return S_OK;
@@ -668,12 +717,20 @@ STDMETHODIMP CDirectVobSubFilter::Info(long lIndex, AM_MEDIA_TYPE** ppmt, DWORD*
     if (ppmt) *ppmt = CreateMediaType(&m_pInput->CurrentMediaType());
 
     if (pdwFlags) {
+        bool hideSub = false, flipPic = false;
+        int selectedLang = 0;
+        {
+            CAutoLock propsLock(&m_propsLock);
+            hideSub = m_fHideSubtitles;
+            selectedLang = m_iSelectedLanguage;
+            flipPic = m_fFlipPicture;
+        }
         *pdwFlags = 0;
-        if ((i == -1 && !m_fHideSubtitles)
-            || (i >= 0 && i < nLangs && i == m_iSelectedLanguage)
-            || (i == nLangs && m_fHideSubtitles)
-            || (i == nLangs + 1 && !m_fFlipPicture)
-            || (i == nLangs + 2 && m_fFlipPicture)) {
+        if ((i == -1 && !hideSub)
+            || (i >= 0 && i < nLangs && i == selectedLang)
+            || (i == nLangs && hideSub)
+            || (i == nLangs + 1 && !flipPic)
+            || (i == nLangs + 2 && flipPic)) {
             *pdwFlags |= AMSTREAMSELECTINFO_ENABLED;
         }
     }
@@ -736,6 +793,7 @@ STDMETHODIMP CDirectVobSubFilter::put_FileName(WCHAR* fn)
 {
     HRESULT hr = CDirectVobSub::put_FileName(fn);
     if (hr == S_OK && !Open()) {
+        CAutoLock propsLock(&m_propsLock);
         m_FileName.clear();
         hr = E_FAIL;
     }
@@ -744,14 +802,13 @@ STDMETHODIMP CDirectVobSubFilter::put_FileName(WCHAR* fn)
 
 STDMETHODIMP CDirectVobSubFilter::get_LanguageCount(int* nLangs)
 {
-    HRESULT hr = CDirectVobSub::get_LanguageCount(nLangs);
-    if (hr == NOERROR && nLangs) {
-        CAutoLock cAutoLock(&m_csQueueLock);
-        *nLangs = 0;
-        for (auto& s : m_pSubStreams)
-            *nLangs += s->GetStreamCount();
-    }
-    return hr;
+    if (!nLangs)
+        return E_POINTER;
+    CAutoLock cAutoLock(&m_csQueueLock);
+    *nLangs = 0;
+    for (auto& s : m_pSubStreams)
+        *nLangs += s->GetStreamCount();
+    return S_OK;
 }
 
 STDMETHODIMP CDirectVobSubFilter::get_LanguageName(int iLanguage, WCHAR** ppName)
@@ -772,6 +829,7 @@ STDMETHODIMP CDirectVobSubFilter::get_LanguageName(int iLanguage, WCHAR** ppName
 
 STDMETHODIMP CDirectVobSubFilter::put_SelectedLanguage(int iSelected)
 {
+    CAutoLock queueLock(&m_csQueueLock);
     HRESULT hr = CDirectVobSub::put_SelectedLanguage(iSelected);
     if (hr == NOERROR)
         UpdateSubtitle(false);
@@ -833,8 +891,12 @@ STDMETHODIMP CDirectVobSubFilter::get_MediaFPS(bool* fEnabled, double* fps)
     if (auto pMS = QueryAs<IMediaSeeking>(m_pGraph)) {
         double rate = 1.0;
         if (SUCCEEDED(pMS->GetRate(&rate))) {
-            m_MediaFPS = rate * m_fps;
-            if (fps) *fps = m_MediaFPS;
+            const double effective = rate * m_fps;
+            {
+                CAutoLock propsLock(&m_propsLock);
+                m_MediaFPS = effective;
+            }
+            if (fps) *fps = effective;
         }
     }
     return hr;
@@ -844,11 +906,20 @@ STDMETHODIMP CDirectVobSubFilter::put_MediaFPS(bool fEnabled, double fps)
 {
     HRESULT hr = CDirectVobSub::put_MediaFPS(fEnabled, fps);
     if (auto pMS = QueryAs<IMediaSeeking>(m_pGraph)) {
+        bool mediaFpsEnabled = false;
+        double mediaFps = 25.0;
+        {
+            CAutoLock propsLock(&m_propsLock);
+            mediaFpsEnabled = m_fMediaFPSEnabled;
+            mediaFps = m_MediaFPS;
+        }
         if (hr == NOERROR && m_fps > 0.0)
-            hr = pMS->SetRate(m_fMediaFPSEnabled ? (m_MediaFPS / m_fps) : 1.0);
+            hr = pMS->SetRate(mediaFpsEnabled ? (mediaFps / m_fps) : 1.0);
         double dRate = 1.0;
-        if (SUCCEEDED(pMS->GetRate(&dRate)))
+        if (SUCCEEDED(pMS->GetRate(&dRate))) {
+            CAutoLock propsLock(&m_propsLock);
             m_MediaFPS = dRate * m_fps;
+        }
     }
     return hr;
 }
@@ -892,8 +963,14 @@ bool CDirectVobSubFilter::Open()
         paths.push_back(L".\\subtitles");
     }
 
+    std::wstring fileName;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        fileName = m_FileName;
+    }
+
     std::vector<std::wstring> found;
-    GetSubFileNames(m_FileName, paths, found);
+    GetSubFileNames(fileName, paths, found);
 
     for (const std::wstring& fn : found) {
         VsfmCoreSub* core = vsfm_core_open_file(fn.c_str(), DEFAULT_CHARSET);
@@ -914,8 +991,11 @@ bool CDirectVobSubFilter::Open()
     }
 
     for (auto* pin : m_pTextInput) {
-        if (pin->IsConnected() && pin->GetSubStream())
-            m_pSubStreams.emplace_back(pin->GetSubStream());
+        if (pin->IsConnected()) {
+            ComPtr<ISubStream> subStream = pin->GetSubStream();
+            if (subStream)
+                m_pSubStreams.emplace_back(std::move(subStream));
+        }
     }
 
     {
@@ -940,9 +1020,17 @@ void CDirectVobSubFilter::UpdateSubtitle(bool fApplyDefStyle)
 
     InvalidateSubtitle();
 
+    bool hideSub = false;
+    int selectedLang = 0;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        hideSub = m_fHideSubtitles;
+        selectedLang = m_iSelectedLanguage;
+    }
+
     ComPtr<ISubStream> pSubStream;
-    if (!m_fHideSubtitles) {
-        int i = m_iSelectedLanguage;
+    if (!hideSub) {
+        int i = selectedLang;
         for (auto& s : m_pSubStreams) {
             int count = s->GetStreamCount();
             if (i >= 0 && i < count) {
@@ -961,6 +1049,18 @@ void CDirectVobSubFilter::SetSubtitle(ISubStream* pSubStream, bool fApplyDefStyl
 {
     CAutoLock cAutoLock(&m_csQueueLock);
 
+    bool overridePlacement = false, onlyForced = false;
+    int placementX = 50, placementY = 90;
+    VsfmPARCompensationType parCompType = VSFM_PAR_DISABLED;
+    {
+        CAutoLock propsLock(&m_propsLock);
+        overridePlacement = m_fOverridePlacement;
+        placementX = m_PlacementXperc;
+        placementY = m_PlacementYperc;
+        onlyForced = m_fOnlyShowForcedVobSubs;
+        parCompType = m_ePARCompensationType;
+    }
+
     int ycbcrMatrix = YCbCrMatrix_BT601;
     int ycbcrRange = YCbCrRange_TV;
 
@@ -970,15 +1070,15 @@ void CDirectVobSubFilter::SetSubtitle(ISubStream* pSubStream, bool fApplyDefStyl
             VsfmCoreKind kind = vsfm_core_kind(core);
 
             if (kind == VSFM_CORE_VOBSUB_FILE || kind == VSFM_CORE_VOBSUB_STREAM) {
-                if (fApplyDefStyle || m_fOverridePlacement || m_fOnlyShowForcedVobSubs) {
-                    vsfm_core_set_vobsub_alignment(core, m_fOverridePlacement ? 1 : 0,
-                                                   m_PlacementXperc, m_PlacementYperc, 1, 1);
-                    vsfm_core_set_vobsub_forced(core, m_fOnlyShowForcedVobSubs ? 1 : 0);
+                if (fApplyDefStyle || overridePlacement || onlyForced) {
+                    vsfm_core_set_vobsub_alignment(core, overridePlacement ? 1 : 0,
+                                                   placementX, placementY, 1, 1);
+                    vsfm_core_set_vobsub_forced(core, onlyForced ? 1 : 0);
                 }
             } else if (kind == VSFM_CORE_TEXT_FILE || kind == VSFM_CORE_TEXT_STREAM) {
-                if (fApplyDefStyle || m_fOverridePlacement) {
-                    vsfm_core_set_text_placement(core, m_fOverridePlacement ? 1 : 0,
-                                                 m_PlacementXperc, m_PlacementYperc);
+                if (fApplyDefStyle || overridePlacement) {
+                    vsfm_core_set_text_placement(core, overridePlacement ? 1 : 0,
+                                                 placementX, placementY);
                 }
 
                 double par = 1.0;
@@ -989,7 +1089,7 @@ void CDirectVobSubFilter::SetSubtitle(ISubStream* pSubStream, bool fApplyDefStyl
                         / (static_cast<double>(m_CurrentVIH2.dwPictAspectRatioX)
                            / static_cast<double>(m_CurrentVIH2.dwPictAspectRatioY));
                 }
-                vsfm_core_set_par_compensation(core, static_cast<VsfmCoreParComp>(m_ePARCompensationType), par);
+                vsfm_core_set_par_compensation(core, static_cast<VsfmCoreParComp>(parCompType), par);
 
                 VsfmCoreYccMatrix cm = VSFM_YCC_MATRIX_BT601;
                 VsfmCoreYccRange cr = VSFM_YCC_RANGE_TV;
@@ -1007,6 +1107,7 @@ void CDirectVobSubFilter::SetSubtitle(ISubStream* pSubStream, bool fApplyDefStyl
         int i = 0;
         for (auto& s : m_pSubStreams) {
             if (s.Get() == pSubStream) {
+                CAutoLock propsLock(&m_propsLock);
                 m_iSelectedLanguage = i + s->GetStream();
                 break;
             }
@@ -1353,11 +1454,12 @@ bool CDirectVobSubFilter2::ShouldWeAutoload(IFilterGraph* pGraph)
 
     if ((externalLoad || webLoad)
         && (webLoad || (fn.find(L"http://") == std::wstring::npos && fn.find(L"mms://") == std::wstring::npos))) {
-        bool prevHide = m_fHideSubtitles;
+        bool prevHide = false;
+        get_HideSubtitles(&prevHide);
         if (!fn.empty() && SUCCEEDED(put_FileName(const_cast<LPWSTR>(fn.c_str()))))
             fRet = true;
         if (prevHide)
-            m_fHideSubtitles = true;
+            put_HideSubtitles(true);
     }
 
     return fRet;
@@ -1378,7 +1480,9 @@ void CDirectVobSubFilter2::GetRidOfInternalScriptRenderer()
                     && SUCCEEDED(pPin->ConnectedTo(&pPinTo)) && pPinTo) {
                     m_pGraph->Disconnect(pPinTo.Get());
                     m_pGraph->Disconnect(pPin.Get());
-                    m_pGraph->ConnectDirect(pPinTo.Get(), GetPin(2 + static_cast<int>(m_pTextInput.size()) - 1), nullptr);
+                    CBasePin* lastTextPin = GetPin(GetPinCount() - 1);
+                    if (lastTextPin)
+                        m_pGraph->ConnectDirect(pPinTo.Get(), lastTextPin, nullptr);
                 }
             }
         }

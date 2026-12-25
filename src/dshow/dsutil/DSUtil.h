@@ -50,9 +50,9 @@ bool BitBltFromYUY2ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp, const 
 bool BitBltFromRGBToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
                         const BYTE* src, int srcpitch, int sbpp);
 
-void AvgLines8(BYTE* dst, DWORD h, DWORD pitch);
-void AvgLines555(BYTE* dst, DWORD h, DWORD pitch);
-void AvgLines565(BYTE* dst, DWORD h, DWORD pitch);
+void AvgLines8(BYTE* dst, DWORD h, DWORD pitch, DWORD rowBytes);
+void AvgLines555(BYTE* dst, DWORD h, DWORD pitch, DWORD rowBytes);
+void AvgLines565(BYTE* dst, DWORD h, DWORD pitch, DWORD rowBytes);
 
 std::wstring GetCurrentProcessExeNameLower();
 

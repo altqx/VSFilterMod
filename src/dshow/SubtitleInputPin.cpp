@@ -198,36 +198,53 @@ HRESULT CSubtitleInputPin::CompleteConnect(IPin* pReceivePin)
     if (!core)
         return E_FAIL;
 
-    m_pSubStream = new (std::nothrow) CCoreSubStream(core);
-    if (!m_pSubStream) {
+    ComPtr<CCoreSubStream> subStream(new (std::nothrow) CCoreSubStream(core));
+    if (!subStream) {
         vsfm_core_destroy(core);
         return E_OUTOFMEMORY;
     }
 
-    AddSubStream(m_pSubStream.Get());
+    {
+        CAutoLock cAutoLock(&m_csReceive);
+        m_pSubStream = subStream;
+    }
+
+    AddSubStream(subStream.Get());
     return __super::CompleteConnect(pReceivePin);
 }
 
 HRESULT CSubtitleInputPin::BreakConnect()
 {
-    if (m_pSubStream) {
-        RemoveSubStream(m_pSubStream.Get());
-        m_pSubStream = nullptr;
+    ComPtr<CCoreSubStream> oldSub;
+    {
+        CAutoLock cAutoLock(&m_csReceive);
+        oldSub = std::move(m_pSubStream);
     }
+    if (oldSub)
+        RemoveSubStream(oldSub.Get());
     return __super::BreakConnect();
 }
 
 STDMETHODIMP CSubtitleInputPin::ReceiveConnection(IPin* pConnector, const AM_MEDIA_TYPE* pmt)
 {
     if (m_Connected) {
-        if (m_pSubStream) {
-            RemoveSubStream(m_pSubStream.Get());
-            m_pSubStream = nullptr;
+        ComPtr<CCoreSubStream> oldSub;
+        {
+            CAutoLock cAutoLock(&m_csReceive);
+            oldSub = std::move(m_pSubStream);
         }
+        if (oldSub)
+            RemoveSubStream(oldSub.Get());
         m_Connected->Release();
         m_Connected = nullptr;
     }
     return __super::ReceiveConnection(pConnector, pmt);
+}
+
+ComPtr<ISubStream> CSubtitleInputPin::GetSubStream()
+{
+    CAutoLock cAutoLock(&m_csReceive);
+    return ComPtr<ISubStream>(m_pSubStream.Get());
 }
 
 STDMETHODIMP CSubtitleInputPin::NewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, double dRate)
@@ -244,11 +261,6 @@ STDMETHODIMP CSubtitleInputPin::Receive(IMediaSample* pSample)
     if (FAILED(hr))
         return hr;
 
-    CAutoLock cAutoLock(&m_csReceive);
-
-    if (!m_pSubStream || !m_pSubStream->Core())
-        return S_OK;
-
     REFERENCE_TIME tStart = 0, tStop = 0;
     pSample->GetTime(&tStart, &tStop);
     tStart += m_tStart;
@@ -264,30 +276,35 @@ STDMETHODIMP CSubtitleInputPin::Receive(IMediaSample* pSample)
         return S_OK;
 
     int changed = 0;
-    VsfmCoreSub* core = m_pSubStream->Core();
+    ComPtr<CCoreSubStream> subStream;
+    {
+        CAutoLock cAutoLock(&m_csReceive);
+        subStream = m_pSubStream;
+        if (!subStream || !subStream->Core())
+            return S_OK;
 
-    if (m_mt.majortype == MEDIATYPE_Text) {
-        if (len >= 5 && std::memcmp(pData, "GAB1", 4) == 0)
-            changed = vsfm_core_push_packet(core, VSFM_PKT_GAB1, tStart, tStop, pData, static_cast<size_t>(len));
-        else if (len >= 5 && std::memcmp(pData, "GAB2", 4) == 0)
-            changed = vsfm_core_push_packet(core, VSFM_PKT_GAB2, tStart, tStop, pData, static_cast<size_t>(len));
-        else
-            changed = vsfm_core_push_packet(core, VSFM_PKT_PLAIN_A, tStart, tStop, pData, static_cast<size_t>(len));
-    } else if (m_mt.majortype == vsfm_guid::MEDIATYPE_Subtitle) {
-        if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_UTF8)
-            changed = vsfm_core_push_packet(core, VSFM_PKT_UTF8, tStart, tStop, pData, static_cast<size_t>(len));
-        else if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_SSA || m_mt.subtype == vsfm_guid::MEDIASUBTYPE_ASS)
-            changed = vsfm_core_push_packet(core, VSFM_PKT_SSA, tStart, tStop, pData, static_cast<size_t>(len));
-        else if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_ASS2)
-            changed = vsfm_core_push_packet(core, VSFM_PKT_ASS2, tStart, tStop, pData, static_cast<size_t>(len));
-        else if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_VOBSUB)
-            changed = vsfm_core_push_packet(core, VSFM_PKT_VOBSUB, tStart, tStop, pData, static_cast<size_t>(len));
+        VsfmCoreSub* core = subStream->Core();
+        if (m_mt.majortype == MEDIATYPE_Text) {
+            if (len >= 5 && std::memcmp(pData, "GAB1", 4) == 0)
+                changed = vsfm_core_push_packet(core, VSFM_PKT_GAB1, tStart, tStop, pData, static_cast<size_t>(len));
+            else if (len >= 5 && std::memcmp(pData, "GAB2", 4) == 0)
+                changed = vsfm_core_push_packet(core, VSFM_PKT_GAB2, tStart, tStop, pData, static_cast<size_t>(len));
+            else
+                changed = vsfm_core_push_packet(core, VSFM_PKT_PLAIN_A, tStart, tStop, pData, static_cast<size_t>(len));
+        } else if (m_mt.majortype == vsfm_guid::MEDIATYPE_Subtitle) {
+            if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_UTF8)
+                changed = vsfm_core_push_packet(core, VSFM_PKT_UTF8, tStart, tStop, pData, static_cast<size_t>(len));
+            else if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_SSA || m_mt.subtype == vsfm_guid::MEDIASUBTYPE_ASS)
+                changed = vsfm_core_push_packet(core, VSFM_PKT_SSA, tStart, tStop, pData, static_cast<size_t>(len));
+            else if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_ASS2)
+                changed = vsfm_core_push_packet(core, VSFM_PKT_ASS2, tStart, tStop, pData, static_cast<size_t>(len));
+            else if (m_mt.subtype == vsfm_guid::MEDIASUBTYPE_VOBSUB)
+                changed = vsfm_core_push_packet(core, VSFM_PKT_VOBSUB, tStart, tStop, pData, static_cast<size_t>(len));
+        }
     }
 
-    if (changed) {
-        // Core lock has already been released; safe to acquire queue lock.
-        InvalidateSubtitle(tStart, m_pSubStream.Get());
-    }
+    if (changed)
+        InvalidateSubtitle(tStart, subStream.Get());
 
     return S_OK;
 }

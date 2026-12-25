@@ -52,6 +52,20 @@ int CopyWideOut(const CStringW& src, wchar_t* buf, size_t buf_chars)
     return len;
 }
 
+CStringW ReadUtf16Le(const uint8_t* bytes, size_t byteLen)
+{
+    const size_t count = byteLen / 2;
+    if (!bytes || count == 0)
+        return CStringW();
+    std::vector<wchar_t> tmp(count + 1, L'\0');
+    for (size_t i = 0; i < count; i++) {
+        uint16_t u = 0;
+        std::memcpy(&u, bytes + i * 2, 2);
+        tmp[i] = static_cast<wchar_t>(u);
+    }
+    return CStringW(tmp.data(), (int)count);
+}
+
 bool HasUtf8Bom(const uint8_t* data, size_t len)
 {
     return len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF;
@@ -375,12 +389,12 @@ int vsfm_core_push_packet(VsfmCoreSub* sub, VsfmCorePacketKind kind,
                     rts->Add(AToW(line), false, s0, s1);
                     changed = 1;
                 } else if (tag == kGab1LanguageUnicode && size >= 2) {
-                    rts->m_name = CString(CStringW((const wchar_t*)(data + pos), size / 2));
+                    rts->m_name = CString(ReadUtf16Le(data + pos, size));
                 } else if (tag == kGab1EntryUnicode && size >= 8) {
                     int32_t s0 = 0, s1 = 0;
                     std::memcpy(&s0, data + pos, 4);
                     std::memcpy(&s1, data + pos + 4, 4);
-                    CStringW line((const wchar_t*)(data + pos + 8), (size - 8) / 2);
+                    CStringW line = ReadUtf16Le(data + pos + 8, size - 8);
                     rts->Add(line, true, s0, s1);
                     changed = 1;
                 }
@@ -402,7 +416,7 @@ int vsfm_core_push_packet(VsfmCoreSub* sub, VsfmCorePacketKind kind,
                     break;
 
                 if (tag == kGab1LanguageUnicode && size >= 2) {
-                    rts->m_name = CString(CStringW((const wchar_t*)(data + pos), size / 2));
+                    rts->m_name = CString(ReadUtf16Le(data + pos, size));
                 } else if (tag == kGab1RawTextSubtitle && size > 0) {
                     rts->Open(const_cast<BYTE*>(data + pos), (int)size, DEFAULT_CHARSET, rts->m_name);
                     sub->hasOrigDefaultStyle = rts->GetDefaultStyle(sub->origDefaultStyle);
@@ -429,6 +443,7 @@ void vsfm_core_clear_stream(VsfmCoreSub* sub)
         if (sub->rts) {
             sub->rts->RemoveAll();
             sub->rts->CreateSegments();
+            sub->rts->Deinit();
         } else if (sub->vobsubStream) {
             sub->vobsubStream->RemoveAll();
         }
@@ -618,13 +633,13 @@ void vsfm_core_get_ycbcr(const VsfmCoreSub* sub, VsfmCoreYccMatrix* out_matrix,
 void vsfm_core_lock(VsfmCoreSub* sub)
 {
     if (sub)
-        sub->lock.Lock();
+        NoThrow([&] { sub->lock.Lock(); });
 }
 
 void vsfm_core_unlock(VsfmCoreSub* sub)
 {
     if (sub)
-        sub->lock.Unlock();
+        NoThrow([&] { sub->lock.Unlock(); });
 }
 
 VsfmCorePos vsfm_core_get_start_pos(VsfmCoreSub* sub, int64_t rt, double fps)

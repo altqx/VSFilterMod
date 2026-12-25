@@ -307,10 +307,13 @@ void memsetd(void* dst, unsigned int c, int nbytes)
 {
     if (!dst || nbytes <= 0)
         return;
-    DWORD* d = static_cast<DWORD*>(dst);
-    int n = nbytes >> 2;
-    for (int i = 0; i < n; i++)
-        d[i] = c;
+    BYTE* b = static_cast<BYTE*>(dst);
+    const int n = nbytes >> 2;
+    for (int i = 0; i < n; i++, b += 4)
+        std::memcpy(b, &c, 4);
+    const int rem = nbytes & 3;
+    if (rem > 0)
+        std::memcpy(b, &c, static_cast<size_t>(rem));
 }
 
 bool ExtractBIH(const AM_MEDIA_TYPE* pmt, BITMAPINFOHEADER* bih)
@@ -750,26 +753,26 @@ bool BitBltFromRGBToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
     return true;
 }
 
-void AvgLines8(BYTE* dst, DWORD h, DWORD pitch)
+void AvgLines8(BYTE* dst, DWORD h, DWORD pitch, DWORD rowBytes)
 {
-    if (h <= 1)
+    if (h <= 1 || rowBytes == 0)
         return;
     for (DWORD y = 0; y + 2 < h; y += 2) {
         const BYTE* r0 = dst + y * pitch;
         BYTE* r1 = dst + (y + 1) * pitch;
         const BYTE* r2 = dst + (y + 2) * pitch;
-        for (DWORD x = 0; x < pitch; x++)
+        for (DWORD x = 0; x < rowBytes; x++)
             r1[x] = static_cast<BYTE>((r0[x] + r2[x] + 1) >> 1);
     }
     if (!(h & 1) && h >= 2)
-        std::memcpy(dst + (h - 1) * pitch, dst + (h - 2) * pitch, pitch);
+        std::memcpy(dst + (h - 1) * pitch, dst + (h - 2) * pitch, rowBytes);
 }
 
-void AvgLines555(BYTE* dst, DWORD h, DWORD pitch)
+void AvgLines555(BYTE* dst, DWORD h, DWORD pitch, DWORD rowBytes)
 {
-    if (h <= 1)
+    if (h <= 1 || rowBytes < 2)
         return;
-    const DWORD count = pitch / 2;
+    const DWORD count = rowBytes / 2;
     for (DWORD y = 0; y + 2 < h; y += 2) {
         const WORD* r0 = reinterpret_cast<const WORD*>(dst + y * pitch);
         WORD* r1 = reinterpret_cast<WORD*>(dst + (y + 1) * pitch);
@@ -782,14 +785,14 @@ void AvgLines555(BYTE* dst, DWORD h, DWORD pitch)
         }
     }
     if (!(h & 1) && h >= 2)
-        std::memcpy(dst + (h - 1) * pitch, dst + (h - 2) * pitch, pitch);
+        std::memcpy(dst + (h - 1) * pitch, dst + (h - 2) * pitch, count * 2);
 }
 
-void AvgLines565(BYTE* dst, DWORD h, DWORD pitch)
+void AvgLines565(BYTE* dst, DWORD h, DWORD pitch, DWORD rowBytes)
 {
-    if (h <= 1)
+    if (h <= 1 || rowBytes < 2)
         return;
-    const DWORD count = pitch / 2;
+    const DWORD count = rowBytes / 2;
     for (DWORD y = 0; y + 2 < h; y += 2) {
         const WORD* r0 = reinterpret_cast<const WORD*>(dst + y * pitch);
         WORD* r1 = reinterpret_cast<WORD*>(dst + (y + 1) * pitch);
@@ -802,7 +805,7 @@ void AvgLines565(BYTE* dst, DWORD h, DWORD pitch)
         }
     }
     if (!(h & 1) && h >= 2)
-        std::memcpy(dst + (h - 1) * pitch, dst + (h - 2) * pitch, pitch);
+        std::memcpy(dst + (h - 1) * pitch, dst + (h - 2) * pitch, count * 2);
 }
 
 std::wstring GetCurrentProcessExeNameLower()

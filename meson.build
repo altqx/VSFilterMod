@@ -25,11 +25,24 @@ host_cpu = host_machine.cpu_family()
 
 add_project_arguments('-D_VSMOD', language : ['c', 'cpp'])
 
+dshow_opt = get_option('directshow')
+if dshow_opt.enabled()
+    if host_system != 'windows' or cxx.get_id() != 'msvc'
+        error('directshow option requires Windows with MSVC')
+    endif
+    enable_dshow = true
+elif dshow_opt.auto()
+    enable_dshow = (host_system == 'windows' and cxx.get_id() == 'msvc')
+else
+    enable_dshow = false
+endif
+
 if host_system == 'windows'
-    add_project_arguments(
-        '-DUNICODE', '-D_UNICODE',
-        '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX',
-        language : ['c', 'cpp'])
+    win_defs = ['-DUNICODE', '-D_UNICODE']
+    if not enable_dshow
+        win_defs += ['-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX']
+    endif
+    add_project_arguments(win_defs, language : ['c', 'cpp'])
 endif
 
 if cxx.get_id() == 'msvc'
@@ -159,20 +172,7 @@ vsfm_src = files(
     'src/subtitles/TextFile.cpp',
     'src/subtitles/VobSubFile.cpp',
     'src/subtitles/VobSubImage.cpp',
-    'src/dshow/vsfm_dshow_core.cpp',
 ) + font_src
-
-dshow_opt = get_option('directshow')
-if dshow_opt.enabled()
-    if host_system != 'windows' or cxx.get_id() != 'msvc'
-        error('directshow option requires Windows with MSVC')
-    endif
-    enable_dshow = true
-elif dshow_opt.auto()
-    enable_dshow = (host_system == 'windows' and cxx.get_id() == 'msvc')
-else
-    enable_dshow = false
-endif
 
 # The version lives in the project() call above and nowhere else: it is
 # configured into vsfm_version.h (and, on Windows, the file properties).
@@ -213,7 +213,8 @@ if host_system == 'windows'
                                          output : 'vsfiltermod_plugin.rc',
                                          configuration : combined_conf)
             version_rc += {target : winmod.compile_resources(combined_rc,
-                include_directories : include_directories('src/dshow'))}
+                include_directories : include_directories('src/dshow'),
+                depend_files : [rc, files('src/dshow/vsfm_dshow.rc', 'src/dshow/resource.h')])}
         else
             version_rc += {target : winmod.compile_resources(rc)}
         endif
@@ -223,23 +224,24 @@ endif
 inc = include_directories('.', 'src', 'src/vsfilter', 'include')
 
 # ---------------------------------------------------------------------------
-# Isolated core and DirectShow static libraries
+# Isolated core and DirectShow static libraries (Windows MSVC only)
 #
 # Core TUs compile with src/compat/ and strict /fp:precise. DirectShow TUs
 # compile in separate static libraries that never see src/compat/,
 # src/subtitles/, or src/font/, crossing only src/dshow/vsfm_dshow_core.h.
 # ---------------------------------------------------------------------------
 
-vsfm_core_lib = static_library('vsfm_core',
-    vsfm_src,
-    include_directories : inc,
-    dependencies : deps,
-    gnu_symbol_visibility : 'hidden')
-
 dshow_libs = []
 dshow_deps = []
 dshow_inc = []
 if enable_dshow
+    vsfm_core_lib = static_library('vsfm_core',
+        vsfm_src + files('src/dshow/vsfm_dshow_core.cpp'),
+        include_directories : inc,
+        cpp_args : ['-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX'],
+        dependencies : deps,
+        gnu_symbol_visibility : 'hidden')
+
     dshow_inc = include_directories('src/dshow', 'src/dshow/BaseClasses', 'src/dshow/dsutil', 'src/dshow/subpic')
 
     baseclasses_src = files(
@@ -253,6 +255,7 @@ if enable_dshow
         'src/dshow/BaseClasses/dllsetup.cpp',
         'src/dshow/BaseClasses/mtype.cpp',
         'src/dshow/BaseClasses/transfrm.cpp',
+        'src/dshow/BaseClasses/videoctl.cpp',
         'src/dshow/BaseClasses/wxdebug.cpp',
         'src/dshow/BaseClasses/wxlist.cpp',
         'src/dshow/BaseClasses/wxutil.cpp',
@@ -261,7 +264,7 @@ if enable_dshow
     baseclasses_lib = static_library('vsfm_baseclasses',
         baseclasses_src,
         include_directories : dshow_inc,
-        cpp_args : ['/UWIN32_LEAN_AND_MEAN', '/UNOMINMAX', '/wd4996', '/wd4267', '/wd4244', '/wd4458', '/wd4312', '/wd4311'],
+        cpp_args : ['/permissive', '/wd4996', '/wd4267', '/wd4244', '/wd4458', '/wd4312', '/wd4311'],
         override_options : ['warning_level=0'])
 
     dshow_filter_src = files(
@@ -281,7 +284,7 @@ if enable_dshow
     dshow_lib = static_library('vsfm_dshow',
         dshow_filter_src,
         include_directories : dshow_inc,
-        cpp_args : ['/UWIN32_LEAN_AND_MEAN', '/wd4996'])
+        cpp_args : ['-DNOMINMAX', '/wd4996'])
 
     dshow_deps += [
         cxx.find_library('strmiids'),
@@ -345,6 +348,7 @@ if enable_dshow
     csri_lib = shared_library('vsfiltermod',
         plugin_src + version_rc.get('plugin', []),
         include_directories : inc,
+        cpp_args : ['-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX'],
         link_with : [vsfm_core_lib] + dshow_libs,
         dependencies : deps + plugin_deps + dshow_deps,
         vs_module_defs : dshow_def,
@@ -355,9 +359,8 @@ if enable_dshow
         install_dir : get_option('libdir') / 'csri')
 else
     csri_lib = shared_library('vsfiltermod',
-        plugin_src + version_rc.get('plugin', []),
+        vsfm_src + plugin_src + version_rc.get('plugin', []),
         include_directories : inc,
-        link_with : [vsfm_core_lib],
         dependencies : deps + plugin_deps,
         name_prefix : '',
         gnu_symbol_visibility : 'hidden',
@@ -490,7 +493,7 @@ if get_option('tests')
         dshow_parity_test = executable('dshow_parity_test',
             files('tests/dshow/dshow_parity_test.cpp'),
             include_directories : dshow_inc,
-            cpp_args : ['/UWIN32_LEAN_AND_MEAN', '/wd4996'],
+            cpp_args : ['-DNOMINMAX', '/wd4996'],
             link_with : [baseclasses_lib],
             dependencies : dshow_deps + [cxx.find_library('ole32')],
             build_by_default : false)

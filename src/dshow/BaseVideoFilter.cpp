@@ -165,7 +165,12 @@ HRESULT CBaseVideoFilter::ReconnectOutput(int w, int h, bool bSendSample, int re
         if (bmi) {
             bmi->biWidth = m_w;
             bmi->biHeight = (bmi->biHeight < 0) ? -m_h : m_h;
-            bmi->biSizeImage = (m_w * m_h * bmi->biBitCount) >> 3;
+            if (bmi->biCompression == BI_RGB || bmi->biCompression == BI_BITFIELDS) {
+                const int rowBytes = ((((m_w * bmi->biBitCount) >> 3) + 3) & ~3);
+                bmi->biSizeImage = static_cast<DWORD>(rowBytes * m_h);
+            } else {
+                bmi->biSizeImage = static_cast<DWORD>((m_w * m_h * bmi->biBitCount) >> 3);
+            }
         }
 
         m_pOutput->GetConnected()->QueryAccept(&mt);
@@ -219,7 +224,7 @@ HRESULT CBaseVideoFilter::CopyBuffer(BYTE* pOut, BYTE** ppIn, int w, int h, int 
 
     int pitchOut = 0;
     if (bihOut.biCompression == BI_RGB || bihOut.biCompression == BI_BITFIELDS)
-        pitchOut = (bihOut.biWidth * bihOut.biBitCount) >> 3;
+        pitchOut = ((((bihOut.biWidth * bihOut.biBitCount) >> 3) + 3) & ~3);
 
     if (h < 0) {
         h = -h;
@@ -423,12 +428,10 @@ static VIDEO_OUTPUT_FORMATS g_DefaultFormats[] = {
     {&MEDIASUBTYPE_RGB32, 1, 32, BI_RGB},
     {&MEDIASUBTYPE_RGB24, 1, 24, BI_RGB},
     {&MEDIASUBTYPE_RGB565, 1, 16, BI_RGB},
-    {&MEDIASUBTYPE_RGB555, 1, 16, BI_RGB},
     {&MEDIASUBTYPE_ARGB32, 1, 32, BI_BITFIELDS},
     {&MEDIASUBTYPE_RGB32, 1, 32, BI_BITFIELDS},
     {&MEDIASUBTYPE_RGB24, 1, 24, BI_BITFIELDS},
     {&MEDIASUBTYPE_RGB565, 1, 16, BI_BITFIELDS},
-    {&MEDIASUBTYPE_RGB555, 1, 16, BI_BITFIELDS},
 };
 
 void CBaseVideoFilter::GetOutputFormats(int& nNumber, VIDEO_OUTPUT_FORMATS** ppFormats)
@@ -474,7 +477,12 @@ HRESULT CBaseVideoFilter::GetMediaType(int iPosition, CMediaType* pmt)
     bihOut.biPlanes = fmts[iPosition / 2].biPlanes;
     bihOut.biBitCount = fmts[iPosition / 2].biBitCount;
     bihOut.biCompression = fmts[iPosition / 2].biCompression;
-    bihOut.biSizeImage = (w * h * bihOut.biBitCount) >> 3;
+    if (bihOut.biCompression == BI_RGB || bihOut.biCompression == BI_BITFIELDS) {
+        const int rowBytes = ((((w * bihOut.biBitCount) >> 3) + 3) & ~3);
+        bihOut.biSizeImage = static_cast<DWORD>(rowBytes * h);
+    } else {
+        bihOut.biSizeImage = static_cast<DWORD>((w * h * bihOut.biBitCount) >> 3);
+    }
 
     if (iPosition & 1) {
         pmt->formattype = FORMAT_VideoInfo;
@@ -596,26 +604,26 @@ STDMETHODIMP CBaseVideoInputAllocator::GetBuffer(IMediaSample** ppBuffer, REFERE
 
 CBaseVideoInputPin::CBaseVideoInputPin(LPCTSTR pObjectName, CBaseVideoFilter* pFilter, HRESULT* phr, LPCWSTR pName)
     : CTransformInputPin(pObjectName, pFilter, phr, pName)
-    , m_pAllocator(nullptr)
 {
 }
 
-CBaseVideoInputPin::~CBaseVideoInputPin()
-{
-    delete m_pAllocator;
-}
+CBaseVideoInputPin::~CBaseVideoInputPin() = default;
 
 STDMETHODIMP CBaseVideoInputPin::GetAllocator(IMemAllocator** ppAllocator)
 {
     CheckPointer(ppAllocator, E_POINTER);
     if (!m_pAllocator) {
         HRESULT hr = S_OK;
-        m_pAllocator = new (std::nothrow) CBaseVideoInputAllocator(&hr);
-        if (!m_pAllocator)
+        auto* alloc = new (std::nothrow) CBaseVideoInputAllocator(&hr);
+        if (!alloc)
             return E_OUTOFMEMORY;
-        m_pAllocator->AddRef();
+        if (FAILED(hr)) {
+            delete alloc;
+            return hr;
+        }
+        m_pAllocator = alloc;
     }
-    (*ppAllocator = m_pAllocator)->AddRef();
+    (*ppAllocator = m_pAllocator.Get())->AddRef();
     return S_OK;
 }
 

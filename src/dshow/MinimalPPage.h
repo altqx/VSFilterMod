@@ -31,6 +31,7 @@ public:
     HRESULT OnConnect(IUnknown* pUnknown) override;
     HRESULT OnDisconnect() override;
     HRESULT OnActivate() override;
+    HRESULT OnDeactivate() override;
     HRESULT OnApplyChanges() override;
     INT_PTR OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;
 };

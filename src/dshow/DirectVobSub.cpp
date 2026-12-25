@@ -101,13 +101,13 @@ STDMETHODIMP CDirectVobSub::get_SelectedLanguage(int* iSelected)
 
 STDMETHODIMP CDirectVobSub::put_SelectedLanguage(int iSelected)
 {
-    CAutoLock cAutoLock(&m_propsLock);
-    if (m_iSelectedLanguage == iSelected)
-        return S_FALSE;
-
     int nCount = 0;
     if (FAILED(get_LanguageCount(&nCount)) || iSelected < 0 || iSelected >= nCount)
         return E_FAIL;
+
+    CAutoLock cAutoLock(&m_propsLock);
+    if (m_iSelectedLanguage == iSelected)
+        return S_FALSE;
 
     m_iSelectedLanguage = iSelected;
     return S_OK;
@@ -440,17 +440,20 @@ STDMETHODIMP CDirectVobSub::put_LoadSettings(int level, bool fExternalLoad,
 
 STDMETHODIMP CDirectVobSub::AdviseSubClock(ISubClock* pSubClock)
 {
+    CAutoLock cAutoLock(&m_propsLock);
     m_pSubClock = pSubClock;
     return S_OK;
 }
 
 STDMETHODIMP_(bool) CDirectVobSub::get_Forced()
 {
+    CAutoLock cAutoLock(&m_propsLock);
     return m_fForced;
 }
 
 STDMETHODIMP CDirectVobSub::put_Forced(bool fForced)
 {
+    CAutoLock cAutoLock(&m_propsLock);
     m_fForced = fForced;
     return S_OK;
 }

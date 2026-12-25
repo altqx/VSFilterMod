@@ -129,11 +129,21 @@ void ColorConvInit()
     ColorConvInitOther(YCbCrMatrix_BT601, YCbCrRange_TV);
 }
 
+static inline BYTE ClampByte(int v)
+{
+    return static_cast<BYTE>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static inline WORD ClampWord(int v)
+{
+    return static_cast<WORD>(v < 0 ? 0 : (v > 65535 ? 65535 : v));
+}
+
 static inline BYTE BlendYuy2Channel(int d, int bias, int alpha, int c)
 {
     int v = (static_cast<int>(static_cast<short>((d - bias) * (alpha >> 1)))) >> 7;
     v += c;
-    return static_cast<BYTE>(v < 0 ? 0 : (v > 255 ? 255 : v));
+    return ClampByte(v);
 }
 
 //
@@ -220,6 +230,10 @@ STDMETHODIMP CMemSubPic::Lock(SubPicDesc& spd)
 STDMETHODIMP CMemSubPic::Unlock(RECT* pDirtyRect)
 {
     m_rcDirty = pDirtyRect ? *pDirtyRect : vsfm_dshow::MakeRect(0, 0, m_spd.w, m_spd.h);
+    if (m_rcDirty.left < 0) m_rcDirty.left = 0;
+    if (m_rcDirty.top < 0) m_rcDirty.top = 0;
+    if (m_rcDirty.right > m_spd.w) m_rcDirty.right = m_spd.w;
+    if (m_rcDirty.bottom > m_spd.h) m_rcDirty.bottom = m_spd.h;
     if (vsfm_dshow::RectIsEmpty(m_rcDirty))
         return S_OK;
 
@@ -295,7 +309,7 @@ STDMETHODIMP CMemSubPic::Unlock(RECT* pDirtyRect)
             for (; s < e; s += 4) {
                 if (s[3] < 0xff) {
                     int y = (c2y_yb[s[0]] + c2y_yg[s[1]] + c2y_yr[s[2]] + (RANGE[0][3] << 16) + 0x8000) >> 16;
-                    int scaled_y = (y - RANGE[0][3] * 2) * cy_cy;
+                    int scaled_y = (y - RANGE[0][3]) * cy_cy;
                     s[1] = Clip[((((s[0] << 16) - scaled_y) >> 10) * c2y_cu + (RANGE[1][3] << 16) + 0x8000) >> 16];
                     s[0] = Clip[((((s[2] << 16) - scaled_y) >> 10) * c2y_cv + (RANGE[2][3] << 16) + 0x8000) >> 16];
                     s[2] = static_cast<BYTE>(y);
@@ -463,17 +477,19 @@ STDMETHODIMP CMemSubPic::AlphaBlt(RECT* pSrc, RECT* pDst, SubPicDesc* pTarget)
             BYTE* d2 = d;
             for (; s2 < s2end; s2 += 4, d2++) {
                 if (s2[3] < 0xff)
-                    d2[0] = static_cast<BYTE>((((d2[0] - RANGE[0][3]) * s2[3]) >> 8) + s2[1]);
+                    d2[0] = ClampByte((((static_cast<int>(d2[0]) - RANGE[0][3]) * s2[3]) >> 8) + s2[1]);
             }
         } else if (dst.type == MSP_P010 || dst.type == MSP_P016) {
             const BYTE* s2 = s;
             const BYTE* s2end = s2 + w * 4;
             WORD* d2 = reinterpret_cast<WORD*>(d);
+            const int bias16 = RANGE[0][3] << 8;
+            const WORD mask = (dst.type == MSP_P010) ? 0xFFC0 : 0xFFFF;
             for (; s2 < s2end; s2 += 4, d2++) {
                 if (s2[3] < 0xff) {
-                    WORD dstLum = d2[0] >> 8;
-                    WORD result = static_cast<WORD>((((dstLum - RANGE[0][3]) * s2[3]) >> 8) + s2[1]);
-                    d2[0] = static_cast<WORD>(result << 8);
+                    const int blended = (((static_cast<int>(d2[0]) - bias16) * static_cast<int>(s2[3])) >> 8)
+                                      + (static_cast<int>(s2[1]) << 8);
+                    d2[0] = static_cast<WORD>(ClampWord(blended) & mask);
                 }
             }
         } else {
@@ -500,8 +516,8 @@ STDMETHODIMP CMemSubPic::AlphaBlt(RECT* pSrc, RECT* pDst, SubPicDesc* pTarget)
         }
 
         BYTE* dd[2];
-        dd[0] = dst.bitsU + dst.pitchUV * rd.top / 2 + rd.left / 2;
-        dd[1] = dst.bitsV + dst.pitchUV * rd.top / 2 + rd.left / 2;
+        dd[0] = dst.bitsU + dst.pitchUV * (rd.top / 2) + rd.left / 2;
+        dd[1] = dst.bitsV + dst.pitchUV * (rd.top / 2) + rd.left / 2;
         if (rd.top > rd.bottom) {
             dd[0] = dst.bitsU + dst.pitchUV * (rd.top / 2 - 1) + rd.left / 2;
             dd[1] = dst.bitsV + dst.pitchUV * (rd.top / 2 - 1) + rd.left / 2;
@@ -520,7 +536,8 @@ STDMETHODIMP CMemSubPic::AlphaBlt(RECT* pSrc, RECT* pDst, SubPicDesc* pTarget)
                 for (; s2 < s2end; s2 += 8, d2++, is2 += 8) {
                     unsigned int ia = (s2[3] + s2[3 + src.pitch] + is2[3] + is2[3 + src.pitch]) >> 2;
                     if (ia < 0xff)
-                        *d2 = static_cast<BYTE>((((*d2 - RANGE[i + 1][3]) * static_cast<int>(ia)) >> 8) + ((s2[0] + s2[src.pitch]) >> 1));
+                        *d2 = ClampByte((((static_cast<int>(*d2) - RANGE[i + 1][3]) * static_cast<int>(ia)) >> 8)
+                                        + ((s2[0] + s2[src.pitch]) >> 1));
                 }
             }
         }
@@ -534,7 +551,7 @@ STDMETHODIMP CMemSubPic::AlphaBlt(RECT* pSrc, RECT* pDst, SubPicDesc* pTarget)
             dst.bitsU = static_cast<BYTE*>(dst.bits) + dst.pitch * dst.h;
 
         BYTE* dd[2];
-        dd[0] = dst.bitsU + dst.pitch * rd.top / 2 + rd.left;
+        dd[0] = dst.bitsU + dst.pitch * (rd.top / 2) + rd.left;
         if (rd.top > rd.bottom) {
             dd[0] = dst.bitsU + dst.pitch * (rd.top / 2 - 1) + rd.left;
             dst.pitch = -dst.pitch;
@@ -553,7 +570,8 @@ STDMETHODIMP CMemSubPic::AlphaBlt(RECT* pSrc, RECT* pDst, SubPicDesc* pTarget)
                 for (; s2 < s2end; s2 += 8, d2 += 2, is2 += 8) {
                     unsigned int ia = (s2[3] + s2[3 + src.pitch] + is2[3] + is2[3 + src.pitch]) >> 2;
                     if (ia < 0xff)
-                        *d2 = static_cast<BYTE>((((*d2 - RANGE[i + 1][3]) * static_cast<int>(ia)) >> 8) + ((s2[0] + s2[src.pitch]) >> 1));
+                        *d2 = ClampByte((((static_cast<int>(*d2) - RANGE[i + 1][3]) * static_cast<int>(ia)) >> 8)
+                                        + ((s2[0] + s2[src.pitch]) >> 1));
                 }
             }
         }
@@ -567,17 +585,19 @@ STDMETHODIMP CMemSubPic::AlphaBlt(RECT* pSrc, RECT* pDst, SubPicDesc* pTarget)
             dst.bitsU = static_cast<BYTE*>(dst.bits) + dst.pitch * dst.h;
 
         BYTE* dd[2];
-        dd[0] = dst.bitsU + dst.pitch * rd.top / 2 + rd.left * 2;
+        dd[0] = dst.bitsU + dst.pitch * (rd.top / 2) + rd.left * 2;
         if (rd.top > rd.bottom) {
             dd[0] = dst.bitsU + dst.pitch * (rd.top / 2 - 1) + rd.left * 2;
             dst.pitch = -dst.pitch;
         }
         dd[1] = dd[0] + 2;
 
+        const WORD mask = (dst.type == MSP_P010) ? 0xFFC0 : 0xFFFF;
         for (int i = 0; i < 2; i++) {
             s = ss[i];
             d = dd[i];
             BYTE* is = ss[1 - i];
+            const int bias16 = RANGE[i + 1][3] << 8;
             for (int j = 0; j < h2; j++, s += src.pitch * 2, d += dst.pitch, is += src.pitch * 2) {
                 const BYTE* s2 = s;
                 const BYTE* s2end = s2 + w * 4;
@@ -586,9 +606,9 @@ STDMETHODIMP CMemSubPic::AlphaBlt(RECT* pSrc, RECT* pDst, SubPicDesc* pTarget)
                 for (; s2 < s2end; s2 += 8, d2 += 2, is2 += 8) {
                     unsigned int ia = (s2[3] + s2[3 + src.pitch] + is2[3] + is2[3 + src.pitch]) >> 2;
                     if (ia < 0xff) {
-                        WORD dstChroma = d2[0] >> 8;
-                        WORD result = static_cast<WORD>(((((dstChroma - RANGE[i + 1][3]) * static_cast<int>(ia)) >> 8) + ((s2[0] + s2[src.pitch]) >> 1)));
-                        d2[0] = static_cast<WORD>(result << 8);
+                        const int sub16 = (static_cast<int>(s2[0]) + static_cast<int>(s2[src.pitch])) << 7;
+                        const int blended = (((static_cast<int>(d2[0]) - bias16) * static_cast<int>(ia)) >> 8) + sub16;
+                        d2[0] = static_cast<WORD>(ClampWord(blended) & mask);
                     }
                 }
             }

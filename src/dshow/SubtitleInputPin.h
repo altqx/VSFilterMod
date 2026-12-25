@@ -33,5 +33,5 @@ public:
     STDMETHODIMP NewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, double dRate);
     STDMETHODIMP Receive(IMediaSample* pSample);
 
-    ISubStream* GetSubStream() const { return m_pSubStream.Get(); }
+    vsfm_dshow::ComPtr<ISubStream> GetSubStream();
 };
