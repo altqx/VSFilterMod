@@ -1051,7 +1051,7 @@ void CDirectVobSubFilter::SetSubtitle(ISubStream* pSubStream, bool fApplyDefStyl
 
     bool overridePlacement = false, onlyForced = false;
     int placementX = 50, placementY = 90;
-    VsfmPARCompensationType parCompType = VSFM_PAR_DISABLED;
+    VsfmPARCompensationType parCompType = VSFM_EPCT_Disabled;
     {
         CAutoLock propsLock(&m_propsLock);
         overridePlacement = m_fOverridePlacement;
