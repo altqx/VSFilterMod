@@ -55,6 +55,7 @@ class CWord : public Rasterizer
 protected:
     double m_scalex, m_scaley;
     CStringW m_str;
+    std::shared_ptr<vsfm::FontFace> m_face;
 
     virtual bool CreatePath() = 0;
 
@@ -78,6 +79,7 @@ public:
     virtual bool Append(CWord* w);
 
     void Paint(CPoint p, CPoint org);
+    bool NeedsPaint(CPoint p) const { return !m_str.IsEmpty() && (!m_fDrawn || (m_p.x & 7) != (p.x & 7) || (m_p.y & 7) != (p.y & 7)); }
 };
 
 class CText : public CWord
@@ -123,11 +125,17 @@ private:
     virtual bool Append(CWord* w);
 
 public:
-    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse);
+    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, bool deferBuild = false);
     virtual ~CClipper();
+
+    void BuildMask();
+    void EnsureFullMask();
 
     CSize m_size;
     bool m_inverse;
+    bool m_built;
+    CRect m_maskRect;
+    BYTE m_bgAlpha;
     BYTE* m_pAlphaMask;
 };
 
@@ -247,6 +255,9 @@ class CRenderedTextSubtitle : public CSimpleTextSubtitle
     int m_polygonBaselineOffset;
     STSStyle *m_pStyleOverride; // the app can decide to use this style instead of a built-in one
     bool m_doOverrideStyle;
+
+    struct RenderPool;
+    std::unique_ptr<RenderPool> m_pool;
 
     void ParseEffect(CSubtitle* sub, CString str);
     void ParseString(CSubtitle* sub, CStringW str, STSStyle& style);

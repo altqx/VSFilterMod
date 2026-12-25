@@ -2893,13 +2893,13 @@ void CSimpleTextSubtitle::CreateSegments()
 {
     m_segments.RemoveAll();
 
-    int i, j;
-
+    const size_t count = GetCount();
     CAtlArray<int> breakpoints;
+    breakpoints.raw().reserve(count * 2);
 
-    for(i = 0; i < GetCount(); i++)
+    for(size_t i = 0; i < count; i++)
     {
-        STSEntry& stse = GetAt(i);
+        const STSEntry& stse = GetAt(i);
         breakpoints.Add(stse.start);
         breakpoints.Add(stse.end);
     }
@@ -2910,9 +2910,10 @@ void CSimpleTextSubtitle::CreateSegments()
      * for a script with no events.) */
     std::sort(breakpoints.GetData(), breakpoints.GetData() + breakpoints.GetCount());
 
-    int* ptr = breakpoints.GetData(), prev = ptr ? *ptr : NULL;
+    int* ptr = breakpoints.GetData(), prev = ptr ? *ptr : 0;
+    m_segments.raw().reserve(breakpoints.GetCount());
 
-    for(i = breakpoints.GetCount(); i > 0; i--, ptr++)
+    for(size_t i = breakpoints.GetCount(); i > 0; i--, ptr++)
     {
         if(*ptr != prev)
         {
@@ -2921,12 +2922,14 @@ void CSimpleTextSubtitle::CreateSegments()
         }
     }
 
-    for(i = 0; i < GetCount(); i++)
+    auto& segs = m_segments.raw();
+    for(size_t i = 0; i < count; i++)
     {
-        STSEntry& stse = GetAt(i);
-        for(j = 0; j < m_segments.GetCount() && m_segments[j].start < stse.start; j++);
-        for(; j < m_segments.GetCount() && m_segments[j].end <= stse.end; j++)
-            m_segments[j].subs.Add(i);
+        const STSEntry& stse = GetAt(i);
+        auto it = std::lower_bound(segs.begin(), segs.end(), stse.start,
+            [](const STSSegment& seg, int start) { return seg.start < start; });
+        for(; it != segs.end() && it->end <= stse.end; ++it)
+            it->subs.Add((int)i);
     }
 
     OnChanged();

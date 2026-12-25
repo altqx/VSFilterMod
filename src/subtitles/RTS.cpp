@@ -21,9 +21,15 @@
 
 #include "../compat/vsfm_compat.h"
 #include "../compat/det_float.h"
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <functional>
 #include <math.h>
+#include <mutex>
+#include <thread>
 #include <time.h>
+#include <vector>
 #include "RTS.h"
 
 /* There used to be a process-wide screen-compatible HDC here, with a refcount,
@@ -90,6 +96,7 @@ CWord::CWord(const STSStyle& style, CStringW str, int ktype, int kstart, int ken
     }
 
     CMyFont font(m_style);
+    m_face = std::move(font.m_face);
     m_ascent = (int)(m_style.fontScaleY / 100 * font.m_ascent);
     m_descent = (int)(m_style.fontScaleY / 100 * font.m_descent);
     m_width = 0;
@@ -123,6 +130,7 @@ void CWord::Paint(CPoint p, CPoint org)
     if(!m_fDrawn)
     {
         if(!CreatePath()) return;
+        m_face.reset();
 
         Transform(CPoint((org.x - p.x) * 8, (org.y - p.y) * 8));
 
@@ -216,7 +224,56 @@ void CWord::Transform(CPoint org)
     if(is_dist)
     {
         float maxx = -2147483648.0f, maxy = -2147483648.0f;
+        const bool hasShearX = m_style.fontShiftX != 0;
+    const bool hasShearY = m_style.fontShiftY != 0;
+
+    if(!is_dist && !jitter && !hasShearX && !hasShearY)
+    {
+        const bool isIdentityRot = (m_style.fontAngleZ == 0 && m_style.fontAngleX == 0 && m_style.fontAngleY == 0 && z0 == 0);
+        if(isIdentityRot)
+        {
+            for(size_t i = 0; i < mPathPoints; i++)
+            {
+                float px = (float)mpPathPoints[i].x;
+                float py = (float)mpPathPoints[i].y;
+                float tx = px * xscale - xorg;
+                float ty = py * yscale - yorg;
+                float x = (tx * xzoomf) / MaxSs(xzoomf, 1000.0f);
+                float y = (ty * yzoomf) / MaxSs(yzoomf, 1000.0f);
+                x = x + xorg;
+                y = y + yorg;
+                x = x + 0.5f;
+                y = y + 0.5f;
+                mpPathPoints[i].x = vsfm::CvtTruncSs(x);
+                mpPathPoints[i].y = vsfm::CvtTruncSs(y);
+            }
+            return;
+        }
         for(size_t i = 0; i < mPathPoints; i++)
+        {
+            const float px = (float)mpPathPoints[i].x;
+            const float py = (float)mpPathPoints[i].y;
+            const float tx = px * xscale - xorg;
+            const float ty = py * yscale - yorg;
+            const float x1 = tx * caz + ty * saz;
+            const float y1 = ty * caz - tx * saz;
+            const float y2 = y1 * cax + z0 * sax;
+            const float z2 = y1 * sax - z0 * cax;
+            const float x3 = x1 * cay + z2 * say;
+            const float z3 = x1 * say - z2 * cay;
+            float x = (x3 * xzoomf) / MaxSs(z3 + xzoomf, 1000.0f);
+            float y = (y2 * yzoomf) / MaxSs(z3 + yzoomf, 1000.0f);
+            x = x + xorg;
+            y = y + yorg;
+            x = x + 0.5f;
+            y = y + 0.5f;
+            mpPathPoints[i].x = vsfm::CvtTruncSs(x);
+            mpPathPoints[i].y = vsfm::CvtTruncSs(y);
+        }
+        return;
+    }
+
+    for(size_t i = 0; i < mPathPoints; i++)
         {
             const float px = (float)mpPathPoints[i].x;
             const float py = (float)mpPathPoints[i].y;
@@ -250,6 +307,55 @@ void CWord::Transform(CPoint org)
      * point order, and a full four draws even for a final group of fewer
      * points. The pattern a given \rnds seed produces depends on this. */
     float rx[4] = {0, 0, 0, 0}, ry[4] = {0, 0, 0, 0}, rz[4] = {0, 0, 0, 0};
+
+    const bool hasShearX = m_style.fontShiftX != 0;
+    const bool hasShearY = m_style.fontShiftY != 0;
+
+    if(!is_dist && !jitter && !hasShearX && !hasShearY)
+    {
+        const bool isIdentityRot = (m_style.fontAngleZ == 0 && m_style.fontAngleX == 0 && m_style.fontAngleY == 0 && z0 == 0);
+        if(isIdentityRot)
+        {
+            for(size_t i = 0; i < mPathPoints; i++)
+            {
+                float px = (float)mpPathPoints[i].x;
+                float py = (float)mpPathPoints[i].y;
+                float tx = px * xscale - xorg;
+                float ty = py * yscale - yorg;
+                float x = (tx * xzoomf) / MaxSs(xzoomf, 1000.0f);
+                float y = (ty * yzoomf) / MaxSs(yzoomf, 1000.0f);
+                x = x + xorg;
+                y = y + yorg;
+                x = x + 0.5f;
+                y = y + 0.5f;
+                mpPathPoints[i].x = vsfm::CvtTruncSs(x);
+                mpPathPoints[i].y = vsfm::CvtTruncSs(y);
+            }
+            return;
+        }
+        for(size_t i = 0; i < mPathPoints; i++)
+        {
+            const float px = (float)mpPathPoints[i].x;
+            const float py = (float)mpPathPoints[i].y;
+            const float tx = px * xscale - xorg;
+            const float ty = py * yscale - yorg;
+            const float x1 = tx * caz + ty * saz;
+            const float y1 = ty * caz - tx * saz;
+            const float y2 = y1 * cax + z0 * sax;
+            const float z2 = y1 * sax - z0 * cax;
+            const float x3 = x1 * cay + z2 * say;
+            const float z3 = x1 * say - z2 * cay;
+            float x = (x3 * xzoomf) / MaxSs(z3 + xzoomf, 1000.0f);
+            float y = (y2 * yzoomf) / MaxSs(z3 + yzoomf, 1000.0f);
+            x = x + xorg;
+            y = y + yorg;
+            x = x + 0.5f;
+            y = y + 0.5f;
+            mpPathPoints[i].x = vsfm::CvtTruncSs(x);
+            mpPathPoints[i].y = vsfm::CvtTruncSs(y);
+        }
+        return;
+    }
 
     for(size_t i = 0; i < mPathPoints; i++)
     {
@@ -367,11 +473,12 @@ CText::CText(const STSStyle& style, CStringW str, int ktype, int kstart, int ken
         m_fWhiteSpaceChar = true;
     }
 
-    CMyFont font(m_style);
-    if(!font.IsValid()) return;
+    if(!m_face || !m_face->IsValid()) return;
 
 #ifdef _VSMOD // patch m007. symbol rotating
     double t = (double)m_style.mod_fontOrient * 3.1415926 / 1800;
+    const double absCosT = m_style.mod_fontOrient ? fabs(vsfm::DetCos(t)) : 1.0;
+    const double absSinT = m_style.mod_fontOrient ? fabs(vsfm::DetSin(t)) : 0.0;
 #endif
     /* The original also took this branch when (long)GetVersion() < 0, i.e. on
      * Windows 9x, whose GDI mismeasured whole runs. That has not been a live
@@ -381,13 +488,13 @@ CText::CText(const STSStyle& style, CStringW str, int ktype, int kstart, int ken
         for(LPCWSTR s = m_str; *s; s++)
         {
             CSize extent;
-            if(!font.m_face->TextExtent(s, 1, &extent))
+            if(!m_face->TextExtent(s, 1, &extent))
             {
                 ASSERT(0);
                 return;
             }
 #ifdef _VSMOD // patch m007. symbol rotating
-            m_width += (int)(extent.cx * fabs(vsfm::DetCos(t)) + extent.cy * fabs(vsfm::DetSin(t)) + m_style.fontSpacing);
+            m_width += (int)(extent.cx * absCosT + extent.cy * absSinT + m_style.fontSpacing);
 #else
             m_width += extent.cx + (int)m_style.fontSpacing;
 #endif
@@ -397,13 +504,13 @@ CText::CText(const STSStyle& style, CStringW str, int ktype, int kstart, int ken
     else
     {
         CSize extent;
-        if(!font.m_face->TextExtent(m_str, m_str.GetLength(), &extent))
+        if(!m_face->TextExtent(m_str, m_str.GetLength(), &extent))
         {
             ASSERT(0);
             return;
         }
 #ifdef _VSMOD // patch m007. symbol rotating
-        m_width += (int)(extent.cx * fabs(vsfm::DetCos(t)) + extent.cy * fabs(vsfm::DetSin(t)));
+        m_width += (int)(extent.cx * absCosT + extent.cy * absSinT);
 #else
         m_width += extent.cx;
 #endif
@@ -424,8 +531,13 @@ bool CText::Append(CWord* w)
 
 bool CText::CreatePath()
 {
-    CMyFont font(m_style);
-    if(!font.IsValid()) return(false);
+    std::shared_ptr<vsfm::FontFace> face = m_face;
+    if(!face || !face->IsValid())
+    {
+        CMyFont font(m_style);
+        if(!font.IsValid()) return(false);
+        face = std::move(font.m_face);
+    }
 
     vsfm::GlyphPath path;
     int width = 0;
@@ -437,7 +549,7 @@ bool CText::CreatePath()
         for(LPCWSTR s = m_str; *s; s++)
         {
             CSize extent;
-            if(!font.m_face->TextExtent(s, 1, &extent))
+            if(!face->TextExtent(s, 1, &extent))
             {
                 ASSERT(0);
                 return(false);
@@ -447,7 +559,7 @@ bool CText::CreatePath()
              * -- the shape of the old PartialBeginPath/TextOutW/PartialEndPath
              * loop, minus the HDC. */
             path.clear();
-            font.m_face->AppendString(s, 1, 0, 0, path);
+            face->AppendString(s, 1, 0, 0, path);
             AppendPath(path, width, 0, bFirstPath);
             bFirstPath = false;
 
@@ -456,7 +568,7 @@ bool CText::CreatePath()
     }
     else
     {
-        font.m_face->AppendString(m_str, m_str.GetLength(), 0, 0, path);
+        face->AppendString(m_str, m_str.GetLength(), 0, 0, path);
         SetPath(path);
     }
 
@@ -676,18 +788,30 @@ bool CPolygon::CreatePath()
 
 // CClipper
 
-CClipper::CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse)
+CClipper::CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, bool deferBuild)
     : CPolygon(STSStyle(), str, 0, 0, 0, scalex, scaley, 0)
 {
     m_size.cx = m_size.cy = 0;
+    m_inverse = inverse;
+    m_built = false;
+    m_maskRect.SetRectEmpty();
+    m_bgAlpha = 0;
     m_pAlphaMask = NULL;
 
-    if(size.cx < 0 || size.cy < 0 || !(m_pAlphaMask = DNew BYTE[size.cx*size.cy])) return;
+    if(size.cx < 0 || size.cy < 0)
+    {
+        m_built = true;
+        return;
+    }
 
     m_size = size;
-    m_inverse = inverse;
+    if(!deferBuild) BuildMask();
+}
 
-    memset(m_pAlphaMask, 0, size.cx * size.cy);
+void CClipper::BuildMask()
+{
+    if(m_built) return;
+    m_built = true;
 
     Paint(CPoint(0, 0), CPoint(0, 0));
 
@@ -711,26 +835,83 @@ CClipper::CClipper(CStringW str, CSize size, double scalex, double scaley, bool 
     if(x + w > m_size.cx) w = m_size.cx - x;
     if(y + h > m_size.cy) h = m_size.cy - y;
 
-    if(w <= 0 || h <= 0) return;
+    if(w <= 0 || h <= 0)
+    {
+        DeleteOutlines();
+        FreeOverlay();
+        m_pAlphaMask = DNew BYTE[1];
+        if(m_pAlphaMask) m_pAlphaMask[0] = 0;
+        return;
+    }
+
+    const size_t maskBytes = (size_t)w * (size_t)h;
+    m_pAlphaMask = DNew BYTE[maskBytes];
+    if(!m_pAlphaMask)
+    {
+        DeleteOutlines();
+        FreeOverlay();
+        return;
+    }
+
+    m_maskRect.SetRect(x, y, x + w, y + h);
+    m_bgAlpha = m_inverse ? 0x40 : 0;
 
     const BYTE* src = mpOverlayBuffer + 2 * (mOverlayWidth * yo + xo);
-    BYTE* dst = m_pAlphaMask + m_size.cx * y + x;
+    BYTE* dst = m_pAlphaMask;
 
-    while(h--)
+    if(!m_inverse)
     {
-        for(ptrdiff_t wt = 0; wt < w; ++wt)
-            dst[wt] = src[wt*2];
-
-        src += 2 * mOverlayWidth;
-        dst += m_size.cx;
+        for(int row = 0; row < h; ++row)
+        {
+            for(ptrdiff_t wt = 0; wt < w; ++wt)
+                dst[wt] = src[wt * 2];
+            src += 2 * mOverlayWidth;
+            dst += w;
+        }
+    }
+    else
+    {
+        for(int row = 0; row < h; ++row)
+        {
+            for(ptrdiff_t wt = 0; wt < w; ++wt)
+                dst[wt] = (BYTE)(0x40 - src[wt * 2]);
+            src += 2 * mOverlayWidth;
+            dst += w;
+        }
     }
 
-    if(inverse)
+    DeleteOutlines();
+    FreeOverlay();
+}
+
+void CClipper::EnsureFullMask()
+{
+    if(!m_built) BuildMask();
+    if(m_size.cx <= 0 || m_size.cy <= 0) return;
+    if(m_maskRect.left == 0 && m_maskRect.top == 0
+       && m_maskRect.right == m_size.cx && m_maskRect.bottom == m_size.cy
+       && m_pAlphaMask)
+        return;
+
+    const size_t fullBytes = (size_t)m_size.cx * (size_t)m_size.cy;
+    BYTE* full = DNew BYTE[fullBytes];
+    if(!full) return;
+    memset(full, m_bgAlpha, fullBytes);
+    if(m_pAlphaMask && !m_maskRect.IsRectEmpty())
     {
-        BYTE* dst = m_pAlphaMask;
-        for(ptrdiff_t i = size.cx * size.cy; i > 0; --i, ++dst)
-            *dst = 0x40 - *dst; // mask is 6 bit
+        const int mw = m_maskRect.Width();
+        const int mh = m_maskRect.Height();
+        for(int row = 0; row < mh; ++row)
+        {
+            memcpy(full + (size_t)(m_maskRect.top + row) * (size_t)m_size.cx + m_maskRect.left,
+                   m_pAlphaMask + (size_t)row * (size_t)mw,
+                   (size_t)mw);
+        }
     }
+    delete[] m_pAlphaMask;
+    m_pAlphaMask = full;
+    m_maskRect.SetRect(0, 0, m_size.cx, m_size.cy);
+    m_bgAlpha = 0;
 }
 
 CClipper::~CClipper()
@@ -1236,6 +1417,7 @@ void CSubtitle::CreateClippers(CSize size)
             m_pClipper = DNew CClipper(str, size, 1, 1, false);
             if(!m_pClipper) return;
         }
+        m_pClipper->EnsureFullMask();
 
         int da = (64 << 8) / width;
         BYTE* am = m_pClipper->m_pAlphaMask;
@@ -1274,6 +1456,7 @@ void CSubtitle::CreateClippers(CSize size)
             m_pClipper = DNew CClipper(str, size, 1, 1, false);
             if(!m_pClipper) return;
         }
+        m_pClipper->EnsureFullMask();
 
         int da = (64 << 8) / height;
         int a = 0;
@@ -1465,6 +1648,77 @@ CRect CScreenLayoutAllocator::AllocRect(CSubtitle* s, int segment, int entry, in
 }
 
 // CRenderedTextSubtitle
+
+struct CRenderedTextSubtitle::RenderPool
+{
+    std::mutex mtx;
+    std::condition_variable cvStart;
+    std::condition_variable cvDone;
+    std::vector<std::thread> workers;
+    const std::function<void()>* fn = nullptr;
+    uint64_t gen = 0;
+    size_t pending = 0;
+    bool stop = false;
+
+    explicit RenderPool(unsigned totalThreads)
+    {
+        const unsigned numWorkers = totalThreads > 1 ? totalThreads - 1 : 0;
+        workers.reserve(numWorkers);
+        for (unsigned i = 0; i < numWorkers; ++i) {
+            workers.emplace_back([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    const std::function<void()>* task = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cvStart.wait(lk, [&] { return gen != seen; });
+                        if (stop) return;
+                        seen = gen;
+                        task = fn;
+                    }
+                    (*task)();
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (--pending == 0) cvDone.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~RenderPool()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+            ++gen;
+        }
+        cvStart.notify_all();
+        for (auto& t : workers)
+            if (t.joinable()) t.join();
+    }
+
+    void Run(const std::function<void()>& work)
+    {
+        if (workers.empty()) {
+            work();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            fn = &work;
+            pending = workers.size();
+            ++gen;
+        }
+        cvStart.notify_all();
+        work();
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cvDone.wait(lk, [&] { return pending == 0; });
+            fn = nullptr;
+        }
+    }
+};
 
 CRenderedTextSubtitle::CRenderedTextSubtitle(CCritSec* pLock, STSStyle *styleOverride, bool doOverride)
     : m_doOverrideStyle(doOverride), m_pStyleOverride(styleOverride)
@@ -1712,185 +1966,208 @@ static void SplitImgParams(CStringW raw, CAtlArray<CStringW>& params)
 }
 #endif
 
+static inline bool WStartsWith(const wchar_t* s, int len, const wchar_t* lit, int litLen)
+{
+    return len >= litLen && wmemcmp(s, lit, (size_t)litLen) == 0;
+}
+
 bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& style, STSStyle& org, bool fAnimate)
 {
     if(!sub) return(false);
 
     int nTags = 0, nUnrecognizedTags = 0;
+    const wchar_t* const sdata = str.GetString();
+    const int slen = str.GetLength();
+    CAtlArray<CStringW> params;
+    params.raw().reserve(10);
 
     for(int i = 0, j; (j = str.Find('\\', i)) >= 0; i = j)
     {
-        CStringW cmd;
-        for(WCHAR c = str[++j]; c && c != '(' && c != '\\'; cmd += c, c = str[++j]);
-        cmd.Trim();
-        if(cmd.IsEmpty()) continue;
+        int cmdStart = ++j;
+        while(j < slen && sdata[j] != L'(' && sdata[j] != L'\\') ++j;
+        int cmdEnd = j;
+        while(cmdStart < cmdEnd && iswspace((wint_t)sdata[cmdStart])) ++cmdStart;
+        while(cmdEnd > cmdStart && iswspace((wint_t)sdata[cmdEnd - 1])) --cmdEnd;
+        if(cmdStart >= cmdEnd) continue;
 
-        CAtlArray<CStringW> params;
+        CStringW cmd(sdata + cmdStart, cmdEnd - cmdStart);
+
+        params.RemoveAll();
         CStringW rawParams;
 
-        if(str[j] == '(')
+        if(j < slen && sdata[j] == L'(')
         {
-            CStringW param;
-            // complex tags search
-            int br = 1; // 1 bracket
-            for(WCHAR c = str[++j]; c && br > 0; param += c, c = str[++j])
+            int pStart = ++j;
+            int br = 1;
+            int pEnd = pStart;
+            while(j < slen && br > 0)
             {
-                if(c == '(') br++;
-                if(c == ')') br--;
-                if(br == 0) break;
+                WCHAR c = sdata[j];
+                if(c == L'(') br++;
+                else if(c == L')') { br--; if(br == 0) { pEnd = j; ++j; break; } }
+                ++j;
+                pEnd = j;
             }
-            param.Trim();
-            rawParams = param;
+            while(pStart < pEnd && iswspace((wint_t)sdata[pStart])) ++pStart;
+            while(pEnd > pStart && iswspace((wint_t)sdata[pEnd - 1])) --pEnd;
+            rawParams = CStringW(sdata + pStart, pEnd - pStart);
 
-            while(!param.IsEmpty())
+            int cur = pStart;
+            while(cur < pEnd)
             {
-                int i = param.Find(','), j = param.Find('\\');
-
-                if(i >= 0 && (j < 0 || i < j))
+                int k = cur;
+                int comma = -1, bslash = -1;
+                while(k < pEnd)
                 {
-                    CStringW s = param.Left(i).Trim();
-                    if(!s.IsEmpty()) params.Add(s);
-                    param = i + 1 < param.GetLength() ? param.Mid(i + 1) : CStringW();
+                    if(sdata[k] == L',') { comma = k; break; }
+                    if(sdata[k] == L'\\') { bslash = k; break; }
+                    ++k;
+                }
+                if(comma >= 0 && (bslash < 0 || comma < bslash))
+                {
+                    int a = cur, b = comma;
+                    while(a < b && iswspace((wint_t)sdata[a])) ++a;
+                    while(b > a && iswspace((wint_t)sdata[b - 1])) --b;
+                    if(a < b) params.Add(CStringW(sdata + a, b - a));
+                    cur = comma + 1;
                 }
                 else
                 {
-                    param.Trim();
-                    if(!param.IsEmpty()) params.Add(param);
-                    param.Empty();
+                    int a = cur, b = pEnd;
+                    while(a < b && iswspace((wint_t)sdata[a])) ++a;
+                    while(b > a && iswspace((wint_t)sdata[b - 1])) --b;
+                    if(a < b) params.Add(CStringW(sdata + a, b - a));
+                    break;
                 }
             }
         }
 
-        if(!cmd.Find(L"1c") || !cmd.Find(L"2c") || !cmd.Find(L"3c") || !cmd.Find(L"4c"))
-            params.Add(cmd.Mid(2).Trim(L"&H")), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"1a") || !cmd.Find(L"2a") || !cmd.Find(L"3a") || !cmd.Find(L"4a"))
-            params.Add(cmd.Mid(2).Trim(L"&H")), cmd = cmd.Left(2);
-#ifdef _VSMOD // patch m010. png background
-        else if(!cmd.Find(L"1img") || !cmd.Find(L"2img") || !cmd.Find(L"3img") || !cmd.Find(L"4img"))
-            SplitImgParams(rawParams, params);
+        const wchar_t* cd = cmd.GetString();
+        const int cl = cmd.GetLength();
+        auto splitArg = [&](int n, bool trimHex) {
+            CStringW arg(cd + n, cl - n);
+            if(trimHex) arg.Trim(L"&H");
+            params.Add(arg);
+            cmd = CStringW(cd, n);
+        };
+
+        switch(cd[0])
+        {
+        case L'1': case L'2': case L'3': case L'4':
+            if(cl >= 2 && cd[1] == L'c') splitArg(2, true);
+            else if(cl >= 2 && cd[1] == L'a') splitArg(2, true);
+#ifdef _VSMOD
+            else if(cl >= 4 && cd[1] == L'i' && cd[2] == L'm' && cd[3] == L'g') SplitImgParams(rawParams, params);
+            else if(cl >= 3 && cd[1] == L'v' && (cd[2] == L'c' || cd[2] == L'a')) ;
 #endif
-#ifdef _VSMOD // patch m004. gradient colors
-        else if(!cmd.Find(L"1vc") || !cmd.Find(L"2vc") || !cmd.Find(L"3vc") || !cmd.Find(L"4vc"))
-            ;//params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
-        else if(!cmd.Find(L"1va") || !cmd.Find(L"2va") || !cmd.Find(L"3va") || !cmd.Find(L"4va"))
-            ;//params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
+            else nUnrecognizedTags++;
+            break;
+        case L'a':
+            if(WStartsWith(cd, cl, L"alpha", 5)) splitArg(5, true);
+            else if(WStartsWith(cd, cl, L"an", 2)) splitArg(2, false);
+            else splitArg(1, false);
+            break;
+        case L'b':
+            if(WStartsWith(cd, cl, L"blur", 4)) splitArg(4, false);
+            else if(WStartsWith(cd, cl, L"bord", 4)) splitArg(4, false);
+            else if(WStartsWith(cd, cl, L"be", 2)) splitArg(2, false);
+            else splitArg(1, false);
+            break;
+        case L'c':
+            if(WStartsWith(cd, cl, L"clip", 4)) ;
+            else splitArg(1, true);
+            break;
+#ifdef _VSMOD
+        case L'd':
+            if(WStartsWith(cd, cl, L"distort", 7)) ;
+            else nUnrecognizedTags++;
+            break;
 #endif
-        else if(!cmd.Find(L"alpha"))
-            params.Add(cmd.Mid(5).Trim(L"&H")), cmd = cmd.Left(5);
-        else if(!cmd.Find(L"an"))
-            params.Add(cmd.Mid(2)), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"a"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-        else if(!cmd.Find(L"blur"))
-            params.Add(cmd.Mid(4)), cmd = cmd.Left(4);
-        else if(!cmd.Find(L"bord"))
-            params.Add(cmd.Mid(4)), cmd = cmd.Left(4);
-        else if(!cmd.Find(L"be"))
-            params.Add(cmd.Mid(2)), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"b"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-        else if(!cmd.Find(L"clip"))
-            ;
-        else if(!cmd.Find(L"c"))
-            params.Add(cmd.Mid(1).Trim(L"&H")), cmd = cmd.Left(1);
-#ifdef _VSMOD // patch m008. distort
-        else if(!cmd.Find(L"distort"))
-            ;
+        case L'f':
+            if(WStartsWith(cd, cl, L"fade", 4)) ;
+            else if(WStartsWith(cd, cl, L"fe", 2)) splitArg(2, false);
+            else if(WStartsWith(cd, cl, L"fn", 2)) splitArg(2, false);
+            else if(WStartsWith(cd, cl, L"frx", 3) || WStartsWith(cd, cl, L"fry", 3) || WStartsWith(cd, cl, L"frz", 3)
+#ifdef _VSMOD
+                    || WStartsWith(cd, cl, L"frs", 3)
 #endif
-        else if(!cmd.Find(L"fade"))
-            ;
-        else if(!cmd.Find(L"fe"))
-            params.Add(cmd.Mid(2)), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"fn"))
-            params.Add(cmd.Mid(2)), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"frx") || !cmd.Find(L"fry") || !cmd.Find(L"frz"))
-            params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
-#ifdef _VSMOD // patch m007. symbol rotating
-        else if(!cmd.Find(L"frs"))
-            params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
+                    || WStartsWith(cd, cl, L"fax", 3) || WStartsWith(cd, cl, L"fay", 3)) splitArg(3, false);
+            else if(WStartsWith(cd, cl, L"fr", 2)) splitArg(2, false);
+            else if(WStartsWith(cd, cl, L"fscx", 4) || WStartsWith(cd, cl, L"fscy", 4)) splitArg(4, false);
+            else if(WStartsWith(cd, cl, L"fsc", 3) || WStartsWith(cd, cl, L"fsp", 3)) splitArg(3, false);
+#ifdef _VSMOD
+            else if(WStartsWith(cd, cl, L"fsvp", 4)) splitArg(4, false);
 #endif
-        else if(!cmd.Find(L"fax") || !cmd.Find(L"fay"))
-            params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
-        else if(!cmd.Find(L"fr"))
-            params.Add(cmd.Mid(2)), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"fscx") || !cmd.Find(L"fscy"))
-            params.Add(cmd.Mid(4)), cmd = cmd.Left(4);
-        else if(!cmd.Find(L"fsc"))
-            params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
-        else if(!cmd.Find(L"fsp"))
-            params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
-#ifdef _VSMOD// patch m001. Vertical fontspacing
-        else if(!cmd.Find(L"fsvp"))
-            params.Add(cmd.Mid(4)), cmd = cmd.Left(4);
+            else if(WStartsWith(cd, cl, L"fs", 2)) splitArg(2, false);
+            else nUnrecognizedTags++;
+            break;
+        case L'i':
+            if(WStartsWith(cd, cl, L"iclip", 5)) ;
+            else splitArg(1, false);
+            break;
+#ifdef _VSMOD
+        case L'j':
+            if(WStartsWith(cd, cl, L"jitter", 6)) ;
+            else nUnrecognizedTags++;
+            break;
 #endif
-        else if(!cmd.Find(L"fs"))
-            params.Add(cmd.Mid(2)), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"iclip"))
-            ;
-        else if(!cmd.Find(L"i"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-#ifdef _VSMOD // patch m011. jitter
-        else if(!cmd.Find(L"jitter"))
-            ;
+        case L'k':
+            if(cl >= 2 && (cd[1] == L't' || cd[1] == L'f' || cd[1] == L'o')) splitArg(2, false);
+            else splitArg(1, false);
+            break;
+        case L'K':
+            splitArg(1, false);
+            break;
+        case L'm':
+            if(WStartsWith(cd, cl, L"move", 4)) ;
+            else nUnrecognizedTags++;
+            break;
+        case L'o':
+            if(WStartsWith(cd, cl, L"org", 3)) ;
+            else nUnrecognizedTags++;
+            break;
+        case L'p':
+            if(WStartsWith(cd, cl, L"pbo", 3)) splitArg(3, false);
+            else if(WStartsWith(cd, cl, L"pos", 3)) ;
+            else splitArg(1, false);
+            break;
+        case L'q':
+            splitArg(1, false);
+            break;
+        case L'r':
+#ifdef _VSMOD
+            if(WStartsWith(cd, cl, L"rndx", 4) || WStartsWith(cd, cl, L"rndy", 4) || WStartsWith(cd, cl, L"rndz", 4) || WStartsWith(cd, cl, L"rnds", 4)) splitArg(4, false);
+            else if(WStartsWith(cd, cl, L"rnd", 3)) splitArg(3, false);
+            else
 #endif
-        else if(!cmd.Find(L"kt") || !cmd.Find(L"kf") || !cmd.Find(L"ko"))
-            params.Add(cmd.Mid(2)), cmd = cmd.Left(2);
-        else if(!cmd.Find(L"k") || !cmd.Find(L"K"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-#ifdef _VSMOD // patch m005. add some move types
-        else if(!cmd.Find(L"mover"))	// radial move
-            ;
-        else if(!cmd.Find(L"moves3"))	// square spline
-            ;
-        else if(!cmd.Find(L"moves4"))	// cubic spline
-            ;
+            splitArg(1, false);
+            break;
+        case L's':
+            if(WStartsWith(cd, cl, L"shad", 4)) splitArg(4, false);
+            else splitArg(1, false);
+            break;
+        case L't':
+            break;
+        case L'u':
+            splitArg(1, false);
+            break;
+        case L'x':
+            if(WStartsWith(cd, cl, L"xbord", 5) || WStartsWith(cd, cl, L"xshad", 5)) splitArg(5, false);
+            else nUnrecognizedTags++;
+            break;
+        case L'y':
+            if(WStartsWith(cd, cl, L"ybord", 5) || WStartsWith(cd, cl, L"yshad", 5)) splitArg(5, false);
+            else nUnrecognizedTags++;
+            break;
+#ifdef _VSMOD
+        case L'z':
+            splitArg(1, false);
+            break;
 #endif
-#ifdef _VSMOD // patch m006. moveable vector clip
-        else if(!cmd.Find(L"movevc"))
-            ;
-#endif
-        else if(!cmd.Find(L"move"))
-            ;
-        else if(!cmd.Find(L"org"))
-            ;
-        else if(!cmd.Find(L"pbo"))
-            params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
-        else if(!cmd.Find(L"pos"))
-            ;
-        else if(!cmd.Find(L"p"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-        else if(!cmd.Find(L"q"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-#ifdef _VSMOD // patch m003. random text points
-        else if(!cmd.Find(L"rndx") || !cmd.Find(L"rndy") || !cmd.Find(L"rndz") || !cmd.Find(L"rnds"))
-            params.Add(cmd.Mid(4)), cmd = cmd.Left(4);
-        else if(!cmd.Find(L"rnd"))
-            params.Add(cmd.Mid(3)), cmd = cmd.Left(3);
-#endif
-        else if(!cmd.Find(L"r"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-        else if(!cmd.Find(L"shad"))
-            params.Add(cmd.Mid(4)), cmd = cmd.Left(4);
-        else if(!cmd.Find(L"s"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-        else if(!cmd.Find(L"t"))
-            ;
-        else if(!cmd.Find(L"u"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-        else if(!cmd.Find(L"xbord"))
-            params.Add(cmd.Mid(5)), cmd = cmd.Left(5);
-        else if(!cmd.Find(L"xshad"))
-            params.Add(cmd.Mid(5)), cmd = cmd.Left(5);
-        else if(!cmd.Find(L"ybord"))
-            params.Add(cmd.Mid(5)), cmd = cmd.Left(5);
-        else if(!cmd.Find(L"yshad"))
-            params.Add(cmd.Mid(5)), cmd = cmd.Left(5);
-#ifdef _VSMOD // patch m002. Z-coord
-        else if(!cmd.Find(L"z"))
-            params.Add(cmd.Mid(1)), cmd = cmd.Left(1);
-#endif
-        else
+        default:
             nUnrecognizedTags++;
+            break;
+        }
 
         nTags++;
 
@@ -2141,12 +2418,12 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
 
             if(params.GetCount() == 1 && !sub->m_pClipper)
             {
-                sub->m_pClipper = DNew CClipper(params[0], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex, sub->m_scaley, invert);
+                sub->m_pClipper = DNew CClipper(params[0], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex, sub->m_scaley, invert, true);
             }
             else if(params.GetCount() == 2 && !sub->m_pClipper)
             {
                 int scale = std::max<long>(vsfm::WcsToL(p, NULL, 10), 1);
-                sub->m_pClipper = DNew CClipper(params[1], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex / (int)(1u << ((unsigned)(scale - 1) & 31)), sub->m_scaley / (int)(1u << ((unsigned)(scale - 1) & 31)), invert);  // see ParsePolygon
+                sub->m_pClipper = DNew CClipper(params[1], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex / (int)(1u << ((unsigned)(scale - 1) & 31)), sub->m_scaley / (int)(1u << ((unsigned)(scale - 1) & 31)), invert, true);  // see ParsePolygon
             }
             else if(params.GetCount() == 4)
             {
@@ -3042,34 +3319,39 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
 #endif
     ParseEffect(sub, GetAt(entry).effect);
 
-    while(!str.IsEmpty())
+    const wchar_t* const sdata = str.GetString();
+    const int slen = str.GetLength();
+    int cur = 0;
+
+    while(cur < slen)
     {
         bool fParsed = false;
 
         int i;
 
-        if(str[0] == '{' && (i = str.Find(L'}')) > 0)
+        if(sdata[cur] == L'{' && (i = str.Find(L'}', cur)) > cur)
         {
-            if(fParsed = ParseSSATag(sub, str.Mid(1, i - 1), stss, orgstss))
-                str = str.Mid(i + 1);
+            if((fParsed = ParseSSATag(sub, str.Mid(cur + 1, i - cur - 1), stss, orgstss)))
+                cur = i + 1;
         }
-        else if(str[0] == '<' && (i = str.Find(L'>')) > 0)
+        else if(sdata[cur] == L'<' && (i = str.Find(L'>', cur)) > cur)
         {
-            if(fParsed = ParseHtmlTag(sub, str.Mid(1, i - 1), stss, orgstss))
-                str = str.Mid(i + 1);
+            if((fParsed = ParseHtmlTag(sub, str.Mid(cur + 1, i - cur - 1), stss, orgstss)))
+                cur = i + 1;
         }
+
+        if(cur >= slen) break;
 
         if(fParsed)
         {
-            i = str.FindOneOf(L"{<");
-            if(i < 0) i = str.GetLength();
-            if(i == 0) continue;
+            i = cur;
+            while(i < slen && sdata[i] != L'{' && sdata[i] != L'<') ++i;
+            if(i == cur) continue;
         }
         else
         {
-            i = str.Mid(1).FindOneOf(L"{<");
-            if(i < 0) i = str.GetLength() - 1;
-            i++;
+            i = cur + 1;
+            while(i < slen && sdata[i] != L'{' && sdata[i] != L'<') ++i;
         }
 
         STSStyle tmp;
@@ -3085,14 +3367,14 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
 
         if(m_nPolygon)
         {
-            ParsePolygon(sub, str.Left(i), tmp);
+            ParsePolygon(sub, str.Mid(cur, i - cur), tmp);
         }
         else
         {
-            ParseString(sub, str.Left(i), tmp);
+            ParseString(sub, str.Mid(cur, i - cur), tmp);
         }
 
-        str = str.Mid(i);
+        cur = i;
     }
 
     // just a "work-around" solution... in most cases nobody will want to use \org together with moving but without rotating the subs
@@ -3101,7 +3383,7 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
 
     sub->m_scrAlignment = abs(sub->m_scrAlignment);
 
-    STSEntry stse = GetAt(entry);
+    const STSEntry& stse = GetAt(entry);
     CRect marginRect = stse.marginRect;
     if(marginRect.left == 0) marginRect.left = orgstss.marginRect.left;
     if(marginRect.top == 0) marginRect.top = orgstss.marginRect.top;
@@ -3124,7 +3406,8 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry)
 
     sub->MakeLines(m_size, marginRect);
 
-    m_subtitleCache[entry] = sub;
+    if(!sub->m_fAnimated)
+        m_subtitleCache[entry] = sub;
 
     return(sub);
 }
@@ -3206,12 +3489,11 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
             CSubtitle* value;
             m_subtitleCache.GetNextAssoc(pos, key, value);
 
-            STSEntry& stse = GetAt(key);
+            const STSEntry& stse = GetAt(key);
             if (stse.end <= (t) || stse.start > (t))
             {
                 delete value;
                 m_subtitleCache.RemoveKey(key);
-                pos = m_subtitleCache.GetStartPosition();
             }
         }
     }
@@ -3219,23 +3501,62 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
     m_sla.AdvanceToSegment(segment, stss->subs);
 
     CAtlArray<LSub> subs;
+    subs.raw().reserve(stss->subs.GetCount());
 
     for(ptrdiff_t i = 0, j = stss->subs.GetCount(); i < j; i++)
     {
         LSub ls;
         ls.idx = stss->subs[i];
-        ls.layer = GetAt(stss->subs[i]).layer;
-        ls.readorder = GetAt(stss->subs[i]).readorder;
+        const STSEntry& e = GetAt(ls.idx);
+        ls.layer = e.layer;
+        ls.readorder = e.readorder;
         subs.Add(ls);
     }
 
     std::stable_sort(subs.GetData(), subs.GetData() + subs.GetCount(), LSubLess);
 
-    for(ptrdiff_t i = 0, j = subs.GetCount(); i < j; i++)
+    struct PreparedSub
+    {
+        CSubtitle* s;
+        CRect clipRect;
+        CPoint org;
+        CPoint org2;
+        CPoint p2;
+        int alpha;
+        int subTime;
+#ifdef _VSMOD
+        MOD_MOVEVC mod_vc;
+#endif
+    };
+
+    struct RasterJob
+    {
+        CClipper* clipper;
+        CWord* word;
+        CPoint pt;
+        CPoint org;
+        bool dropOutlines;
+    };
+
+    const ptrdiff_t totalSubs = (ptrdiff_t)subs.GetCount();
+    const ptrdiff_t kSubBatch = 32;
+
+    std::vector<PreparedSub> preps;
+    preps.reserve((size_t)std::min<ptrdiff_t>(totalSubs, kSubBatch));
+    std::vector<RasterJob> jobs;
+    jobs.reserve((size_t)std::min<ptrdiff_t>(totalSubs, kSubBatch) * 4);
+
+    for(ptrdiff_t batchStart = 0; batchStart < totalSubs; batchStart += kSubBatch)
+    {
+        const ptrdiff_t batchEnd = std::min<ptrdiff_t>(batchStart + kSubBatch, totalSubs);
+        preps.clear();
+        jobs.clear();
+
+    for(ptrdiff_t i = batchStart; i < batchEnd; i++)
     {
         int entry = subs[i].idx;
 
-        STSEntry stse = GetAt(entry);
+        const STSEntry& stse = GetAt(entry);
 
         {
             int start = TranslateStart(entry, fps);
@@ -3258,13 +3579,13 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
 
         CPoint org2;
 
-        BYTE* pAlphaMask = s->m_pClipper ? s->m_pClipper->m_pAlphaMask : NULL;
-
 #ifdef _VSMOD // patch m006. moveable vector clip
         MOD_MOVEVC mod_vc;
         mod_vc.spd = CSize(spd.w, spd.h);
-        //mod_vc.alphamask = pAlphaMask;
-        mod_vc.size = s->m_pClipper ? s->m_pClipper->m_size : CSize(0, 0);
+        if (s->m_pClipper)
+        {
+            mod_vc.size = s->m_pClipper->m_size;
+        }
 #endif
 
         for(int k = 0; k < EF_NUMBEROFEFFECTS; k++)
@@ -3584,11 +3905,143 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
 
         if(!fOrgOverride) org2 = org;
 
-        CPoint p, p2(0, r.top);
+        PreparedSub prep;
+        prep.s = s;
+        prep.clipRect = clipRect;
+        prep.org = org;
+        prep.org2 = org2;
+        prep.p2 = CPoint(0, r.top);
+        prep.alpha = alpha;
+        prep.subTime = m_time;
+#ifdef _VSMOD
+        prep.mod_vc = mod_vc;
+#endif
+        preps.push_back(prep);
 
+        if(s->m_pClipper && !s->m_pClipper->m_built)
+            jobs.push_back(RasterJob{ s->m_pClipper, nullptr, CPoint(0, 0), CPoint(0, 0), false });
+
+        const bool subCanDropOutlines = s->m_fAnimated
+            || (!s->m_effects[EF_MOVE] && !s->m_effects[EF_BANNER] && !s->m_effects[EF_SCROLL]);
+
+        CPoint lp = prep.p2;
+        POSITION lpos = s->GetHeadPosition();
+        while(lpos)
+        {
+            CLine* l = s->GetNext(lpos);
+            lp.x = (s->m_scrAlignment % 3) == 1 ? org.x
+                   : (s->m_scrAlignment % 3) == 0 ? org.x - l->m_width
+                   :                                org.x - (l->m_width / 2);
+            CPoint wp = lp;
+            POSITION wpos = l->GetHeadPosition();
+            while(wpos)
+            {
+                CWord* w = l->GetNext(wpos);
+                if(w->m_fLineBreak) break;
+                int x = wp.x;
+#ifdef _VSMOD
+                int y = wp.y - w->m_style.mod_verticalSpace + l->m_ascent - w->m_ascent;
+                if(w->m_style.shadowDepthX != 0 || w->m_style.shadowDepthY != 0)
+                {
+                    x += (int)(w->m_style.shadowDepthX + 0.5);
+                    y += (int)(w->m_style.shadowDepthY + 0.5);
+                }
+                CPoint mj = w->m_style.mod_jitter.getOffset(rt);
+                x += mj.x;
+                y += mj.y;
+#else
+                int y = wp.y + l->m_ascent - w->m_ascent;
+                if(w->m_style.shadowDepthX != 0 || w->m_style.shadowDepthY != 0)
+                {
+                    x += (int)(w->m_style.shadowDepthX + 0.5);
+                    y += (int)(w->m_style.shadowDepthY + 0.5);
+                }
+#endif
+                if(w->NeedsPaint(CPoint(x, y)))
+                {
+                    const bool dropWord = subCanDropOutlines
+                        && !w->m_style.mod_jitter.enabled
+                        && (w->m_style.shadowDepthX == 0 || (((int)(w->m_style.shadowDepthX + 0.5)) & 7) == 0)
+                        && (w->m_style.shadowDepthY == 0 || (((int)(w->m_style.shadowDepthY + 0.5)) & 7) == 0);
+                    jobs.push_back(RasterJob{ nullptr, w, CPoint(x, y), org2, dropWord });
+                }
+                wp.x += w->m_width;
+            }
+            lp.y += l->m_ascent + l->m_descent;
+        }
+    }
+
+    // Parallel rasterization of independent words and clip masks.
+    if(jobs.size() >= 6)
+    {
+        if(!m_pool)
+        {
+            unsigned hw = std::thread::hardware_concurrency();
+            unsigned threads = hw > 6 ? 6 : (hw < 1 ? 1 : hw);
+            m_pool.reset(new RenderPool(threads));
+        }
+        std::atomic<size_t> nextJob(0);
+        const size_t totalJobs = jobs.size();
+        m_pool->Run([&] {
+            for(;;)
+            {
+                size_t idx = nextJob.fetch_add(1, std::memory_order_relaxed);
+                if(idx >= totalJobs) break;
+                const RasterJob& job = jobs[idx];
+                if(job.clipper) job.clipper->BuildMask();
+                else
+                {
+                    job.word->Paint(job.pt, job.org);
+                    if(job.dropOutlines)
+                    {
+                        job.word->DeleteOutlines();
+                        if(job.word->m_pOpaqueBox) job.word->m_pOpaqueBox->DeleteOutlines();
+                    }
+                }
+            }
+        });
+    }
+    else
+    {
+        for(const RasterJob& job : jobs)
+        {
+            if(job.clipper) job.clipper->BuildMask();
+            else
+            {
+                job.word->Paint(job.pt, job.org);
+                if(job.dropOutlines)
+                {
+                    job.word->DeleteOutlines();
+                    if(job.word->m_pOpaqueBox) job.word->m_pOpaqueBox->DeleteOutlines();
+                }
+            }
+        }
+    }
+
+    // Composite sequentially in exact LSubLess painter's order.
+    for(PreparedSub& prep : preps)
+    {
+        CSubtitle* s = prep.s;
+        CRect& clipRect = prep.clipRect;
+        const CPoint& org = prep.org;
+        const CPoint& org2 = prep.org2;
+        const CPoint& p2 = prep.p2;
+        const int alpha = prep.alpha;
+        m_time = prep.subTime;
+
+        BYTE* pAlphaMask = s->m_pClipper ? s->m_pClipper->m_pAlphaMask : NULL;
+#ifdef _VSMOD
+        MOD_MOVEVC& mod_vc = prep.mod_vc;
+        if(s->m_pClipper)
+        {
+            mod_vc.maskRect = s->m_pClipper->m_maskRect;
+            mod_vc.bgAlpha = s->m_pClipper->m_bgAlpha;
+            mod_vc.maskData = s->m_pClipper->m_pAlphaMask;
+        }
+#endif
+
+        CPoint p;
         POSITION pos;
-
-        p = p2;
 
         // Rectangles for inverse clip
         CRect iclipRect[4];
@@ -3597,6 +4050,7 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
         iclipRect[2] = CRect(clipRect.right, clipRect.top, spd.w, clipRect.bottom);
         iclipRect[3] = CRect(0, clipRect.bottom, spd.w, spd.h);
 
+        p = p2;
         pos = s->GetHeadPosition();
         while(pos)
         {
@@ -3712,7 +4166,11 @@ HRESULT CRenderedTextSubtitle::Render(SubPicDesc& spd, REFERENCE_TIME rt, double
             p.y += l->m_ascent + l->m_descent;
         }
 
-        //delete s;
+        if(s->m_fAnimated)
+        {
+            delete s;
+        }
+    }
     }
 
     bbox = bbox2;

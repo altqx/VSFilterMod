@@ -402,12 +402,12 @@ public:
      * `str == L"x"` is ambiguous between the built-in pointer comparison
      * (converting the left side) and the CStringT comparison (converting the
      * right side). ATL declares the same pair for the same reason. */
-    friend bool operator==(const CStringT& a, const T* p) { return a.m_str == StringType(p ? p : (const T*)Empties()); }
+    friend bool operator==(const CStringT& a, const T* p) { return a.m_str == (p ? p : Empties()); }
     friend bool operator!=(const CStringT& a, const T* p) { return !(a == p); }
     friend bool operator==(const T* p, const CStringT& a) { return a == p; }
     friend bool operator!=(const T* p, const CStringT& a) { return !(a == p); }
-    friend bool operator< (const CStringT& a, const T* p) { return a.m_str <  StringType(p ? p : (const T*)Empties()); }
-    friend bool operator> (const CStringT& a, const T* p) { return a.m_str >  StringType(p ? p : (const T*)Empties()); }
+    friend bool operator< (const CStringT& a, const T* p) { return a.m_str <  (p ? p : Empties()); }
+    friend bool operator> (const CStringT& a, const T* p) { return a.m_str >  (p ? p : Empties()); }
 
     /* Narrow literal against a wide string (and vice versa); the tree does
      * this in a handful of tag comparisons. */

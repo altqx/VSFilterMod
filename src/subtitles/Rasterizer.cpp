@@ -20,6 +20,7 @@
  */
 
 #include "../compat/vsfm_compat.h"
+#include "../compat/simd_compat.h"
 #include <string.h>
 #include <math.h>
 #include <vector>
@@ -333,6 +334,73 @@ bool Rasterizer::AppendPath(const vsfm::GlyphPath& path, long dx, long dy, bool 
 static const int64_t kMaxShapeExtent = (int64_t)1 << 20;
 static const int64_t kMaxShapeArea = (int64_t)1 << 34;
 
+namespace {
+
+struct ScanScratch
+{
+    void* edges = nullptr;
+    size_t edgeCap = 0;
+    std::vector<size_t> scan;
+    std::vector<int> heap;
+
+    ~ScanScratch() { free(edges); }
+};
+
+ScanScratch& GetScanScratch()
+{
+    thread_local ScanScratch s;
+    return s;
+}
+
+struct BoxBlurScratch
+{
+    std::vector<BYTE> planeA;
+    std::vector<BYTE> planeB;
+    std::vector<uint16_t> hbuf[3];
+};
+
+BoxBlurScratch& GetBoxBlurScratch()
+{
+    thread_local BoxBlurScratch s;
+    return s;
+}
+
+inline void ComputeH121(const BYTE* src, uint16_t* dst, int w)
+{
+    int i = 1;
+#if defined(VSFM_HAVE_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8 <= w - 1; i += 8) {
+        __m128i a = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)(src + i - 1)), zero);
+        __m128i b = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)(src + i)), zero);
+        __m128i c = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)(src + i + 1)), zero);
+        __m128i sum = _mm_add_epi16(_mm_add_epi16(a, c), _mm_slli_epi16(b, 1));
+        _mm_storeu_si128((__m128i*)(dst + i), sum);
+    }
+#endif
+    for (; i < w - 1; ++i)
+        dst[i] = (uint16_t)(src[i - 1] + (src[i] << 1) + src[i + 1]);
+}
+
+inline void CombineV121(const uint16_t* h0, const uint16_t* h1, const uint16_t* h2, BYTE* dst, int w)
+{
+    int i = 1;
+#if defined(VSFM_HAVE_SSE2)
+    for (; i + 8 <= w - 1; i += 8) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(h0 + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(h1 + i));
+        __m128i c = _mm_loadu_si128((const __m128i*)(h2 + i));
+        __m128i sum = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(a, c), _mm_slli_epi16(b, 1)), 4);
+        __m128i packed = _mm_packus_epi16(sum, sum);
+        _mm_storel_epi64((__m128i*)(dst + i), packed);
+    }
+#endif
+    for (; i < w - 1; ++i)
+        dst[i] = (BYTE)((h0[i] + (h1[i] << 1) + h2[i]) >> 4);
+}
+
+} // namespace
+
 bool Rasterizer::ScanConvert()
 {
     size_t lastmoveto = -1;
@@ -412,16 +480,19 @@ bool Rasterizer::ScanConvert()
     mPathOffsetX = (int)minx;
     mPathOffsetY = (int)miny;
 
-    // Initialize edge buffer.  We use edge 0 as a sentinel.
-
+    // Initialize edge buffer from thread-local scratch. We use edge 0 as a sentinel.
+    ScanScratch& scratch = GetScanScratch();
     mEdgeNext = 1;
-    mEdgeHeapSize = 2048;
-    mpEdgeBuffer = (Edge*)malloc(sizeof(Edge) * mEdgeHeapSize);
+    if (!scratch.edges || scratch.edgeCap < 2048) {
+        scratch.edgeCap = 2048;
+        scratch.edges = realloc(scratch.edges, sizeof(Edge) * scratch.edgeCap);
+    }
+    mpEdgeBuffer = (Edge*)scratch.edges;
+    mEdgeHeapSize = scratch.edgeCap;
 
     // Initialize scanline list.
-
-    mpScanBuffer = DNew size_t[mHeight];
-    memset(mpScanBuffer, 0, mHeight * sizeof(size_t));
+    scratch.scan.assign((size_t)mHeight, 0);
+    mpScanBuffer = scratch.scan.data();
 
     // Scan convert the outline.  Yuck, Bezier curves....
 
@@ -478,7 +549,8 @@ bool Rasterizer::ScanConvert()
     // a scanline's worth of edges from the singly-linked lists, and another
     // to collect the actual scans.
 
-    std::vector<int> heap;
+    std::vector<int>& heap = scratch.heap;
+    heap.clear();
 
     mOutline.reserve(mEdgeNext / 2);
 
@@ -486,11 +558,14 @@ bool Rasterizer::ScanConvert()
 
     for(y = 0; y < mHeight; ++y)
     {
+        size_t ptr = mpScanBuffer[y];
+        if (!ptr) continue;
+
         int count = 0;
 
         // Detangle scanline into edge heap.
 
-        for(size_t ptr = (mpScanBuffer[y] & size_t(-1)); ptr; ptr = mpEdgeBuffer[ptr].next)
+        for(; ptr; ptr = mpEdgeBuffer[ptr].next)
         {
             heap.push_back(mpEdgeBuffer[ptr].posandflag);
         }
@@ -499,19 +574,20 @@ bool Rasterizer::ScanConvert()
         // one more than closing edges at the same spot, so we won't have any
         // problems with abutting spans.
 
-        std::sort(heap.begin(), heap.end()/*begin() + heap.size()*/);
+        std::sort(heap.begin(), heap.end());
 
         // Process edges and add spans.  Since we only check for a non-zero
         // winding number, it doesn't matter which way the outlines go!
 
-        std::vector<int>::iterator itX1 = heap.begin();
-        std::vector<int>::iterator itX2 = heap.end(); // begin() + heap.size();
+        const int* itX1 = heap.data();
+        const int* itX2 = itX1 + heap.size();
+        const uint64_t yKey = ((uint64_t)y << 32) + 0x4000000040000000ULL;
 
-        size_t x1, x2;
+        size_t x1 = 0, x2;
 
         for(; itX1 != itX2; ++itX1)
         {
-            size_t x = *itX1;
+            size_t x = (size_t)*itX1;
 
             if(!count)
                 x1 = (x >> 1);
@@ -526,17 +602,28 @@ bool Rasterizer::ScanConvert()
                 x2 = (x >> 1);
 
                 if(x2 > x1)
-                    mOutline.push_back(std::pair<__int64, __int64>((y << 32) + x1 + 0x4000000040000000LL, (y << 32) + x2 + 0x4000000040000000LL)); // G: damn Avery, this is evil! :)
+                    mOutline.emplace_back(yKey + x1, yKey + x2);
             }
         }
 
         heap.clear();
     }
 
-    // Dump the edge and scan buffers, since we no longer need them.
-
-    free(mpEdgeBuffer);
-    delete [] mpScanBuffer;
+    // Return edge and scan buffers to thread-local scratch (shrink huge outliers).
+    if (mEdgeHeapSize > 65536) {
+        free(mpEdgeBuffer);
+        scratch.edges = nullptr;
+        scratch.edgeCap = 0;
+    } else {
+        scratch.edges = mpEdgeBuffer;
+        scratch.edgeCap = mEdgeHeapSize;
+    }
+    mpEdgeBuffer = NULL;
+    mEdgeHeapSize = 0;
+    mpScanBuffer = NULL;
+    if (scratch.scan.capacity() > 65536) {
+        std::vector<size_t>().swap(scratch.scan);
+    }
 
     // All done!
 
@@ -547,16 +634,20 @@ using namespace std;
 
 void Rasterizer::_OverlapRegion(tSpanBuffer& dst, tSpanBuffer& src, int dx, int dy)
 {
-    tSpanBuffer temp;
-
-    temp.reserve(dst.size() + src.size());
+    thread_local tSpanBuffer temp;
+    temp.clear();
+    if (temp.capacity() < dst.size() + src.size())
+        temp.reserve(dst.size() + src.size());
 
     dst.swap(temp);
+    dst.clear();
+    if (dst.capacity() < temp.size() + src.size())
+        dst.reserve(temp.size() + src.size());
 
-    tSpanBuffer::iterator itA = temp.begin();
-    tSpanBuffer::iterator itAE = temp.end();
-    tSpanBuffer::iterator itB = src.begin();
-    tSpanBuffer::iterator itBE = src.end();
+    const tSpan* itA = temp.data();
+    const tSpan* const itAE = itA + temp.size();
+    const tSpan* itB = src.data();
+    const tSpan* const itBE = itB + src.size();
 
     // Don't worry -- even if dy<0 this will still work! // G: hehe, the evil twin :)
 
@@ -567,104 +658,58 @@ void Rasterizer::_OverlapRegion(tSpanBuffer& dst, tSpanBuffer& src, int dx, int 
     {
         if((*itB).first + offset1 < (*itA).first)
         {
-            // B span is earlier.  Use it.
-
             uint64_t x1 = (*itB).first + offset1;
             uint64_t x2 = (*itB).second + offset2;
-
             ++itB;
-
-            // B spans don't overlap, so begin merge loop with A first.
 
             for(;;)
             {
-                // If we run out of A spans or the A span doesn't overlap,
-                // then the next B span can't either (because B spans don't
-                // overlap) and we exit.
-
                 if(itA == itAE || (*itA).first > x2)
                     break;
-
-                do
-                {
-                    x2 = _MAX(x2, (*itA++).second);
-                }
+                do { x2 = _MAX(x2, (*itA++).second); }
                 while(itA != itAE && (*itA).first <= x2);
-
-                // If we run out of B spans or the B span doesn't overlap,
-                // then the next A span can't either (because A spans don't
-                // overlap) and we exit.
 
                 if(itB == itBE || (*itB).first + offset1 > x2)
                     break;
-
-                do
-                {
-                    x2 = _MAX(x2, (*itB++).second + offset2);
-                }
+                do { x2 = _MAX(x2, (*itB++).second + offset2); }
                 while(itB != itBE && (*itB).first + offset1 <= x2);
             }
 
-            // Flush span.
-
-            dst.push_back(tSpan(x1, x2));
+            dst.emplace_back(x1, x2);
         }
         else
         {
-            // A span is earlier.  Use it.
-
             uint64_t x1 = (*itA).first;
             uint64_t x2 = (*itA).second;
-
             ++itA;
-
-            // A spans don't overlap, so begin merge loop with B first.
 
             for(;;)
             {
-                // If we run out of B spans or the B span doesn't overlap,
-                // then the next A span can't either (because A spans don't
-                // overlap) and we exit.
-
                 if(itB == itBE || (*itB).first + offset1 > x2)
                     break;
-
-                do
-                {
-                    x2 = _MAX(x2, (*itB++).second + offset2);
-                }
+                do { x2 = _MAX(x2, (*itB++).second + offset2); }
                 while(itB != itBE && (*itB).first + offset1 <= x2);
-
-                // If we run out of A spans or the A span doesn't overlap,
-                // then the next B span can't either (because B spans don't
-                // overlap) and we exit.
 
                 if(itA == itAE || (*itA).first > x2)
                     break;
-
-                do
-                {
-                    x2 = _MAX(x2, (*itA++).second);
-                }
+                do { x2 = _MAX(x2, (*itA++).second); }
                 while(itA != itAE && (*itA).first <= x2);
             }
 
-            // Flush span.
-
-            dst.push_back(tSpan(x1, x2));
+            dst.emplace_back(x1, x2);
         }
     }
 
-    // Copy over leftover spans.
-
-    while(itA != itAE)
-        dst.push_back(*itA++);
+    if(itA != itAE)
+        dst.insert(dst.end(), itA, itAE);
 
     while(itB != itBE)
     {
-        dst.push_back(tSpan((*itB).first + offset1, (*itB).second + offset2));
+        dst.emplace_back((*itB).first + offset1, (*itB).second + offset2);
         ++itB;
     }
+
+    if(temp.capacity() > 65536) tSpanBuffer().swap(temp);
 }
 
 bool Rasterizer::CreateWidenedRegion(int rx, int ry)
@@ -694,21 +739,21 @@ bool Rasterizer::CreateWidenedRegion(int rx, int ry)
     }
 
     mWideBorder = std::max(rx, ry);
+    mWideOutline.clear();
+
+    if(mOutline.empty() || (rx == 0 && ry == 0))
+        return true;
 
     if(ry > 0)
     {
-        // Do a half circle.
-        // _OverlapRegion mirrors this so both halves are done.
         for(ptrdiff_t y = -ry; y <= ry; ++y)
         {
             int x = (int)(0.5 + sqrt(float(ry * ry - y * y)) * float(rx) / float(ry));
-
-            _OverlapRegion(mWideOutline, mOutline, x, y);
+            _OverlapRegion(mWideOutline, mOutline, x, (int)y);
         }
     }
     else if(ry == 0 && rx > 0)
     {
-        // There are artifacts if we don't make at least two overlaps of the line, even at same Y coord
         _OverlapRegion(mWideOutline, mOutline, rx, 0);
         _OverlapRegion(mWideOutline, mOutline, rx, 0);
     }
@@ -718,8 +763,8 @@ bool Rasterizer::CreateWidenedRegion(int rx, int ry)
 
 void Rasterizer::DeleteOutlines()
 {
-    mWideOutline.clear();
-    mOutline.clear();
+    tSpanBuffer().swap(mWideOutline);
+    tSpanBuffer().swap(mOutline);
 }
 
 bool Rasterizer::Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlur)
@@ -830,53 +875,74 @@ bool Rasterizer::Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlur)
         GaussianKernel filter(fGaussianBlur);
         if(mOverlayWidth >= filter.width && mOverlayHeight >= filter.width)
         {
-            size_t pitch = mOverlayWidth * 2;
-
-            BYTE *tmp = DNew BYTE[pitch*mOverlayHeight];
-            if(!tmp) return(false);
-
+            size_t pitch = (size_t)mOverlayWidth * 2;
             int border = !mWideOutline.empty() ? 1 : 0;
-
-            BYTE *src = mpOverlayBuffer + border;
-
-            SeparableFilterX<2>(src, tmp, mOverlayWidth, mOverlayHeight, pitch, filter.kernel, filter.width, filter.divisor);
-            SeparableFilterY<2>(tmp, src, mOverlayWidth, mOverlayHeight, pitch, filter.kernel, filter.width, filter.divisor);
-
-            delete[] tmp;
+            SeparableGaussianBlurStride2(mpOverlayBuffer + border, mOverlayWidth, mOverlayHeight, (ptrdiff_t)pitch, filter.kernel, filter.width, filter.divisor);
         }
     }
 
-    // If we're blurring, do a 3x3 box blur
-    // Can't do it on subpictures smaller than 3x3 pixels
-    for(int pass = 0; pass < fBlur; pass++)
+    // If we're blurring, do an exact separable [1, 2, 1] x [1, 2, 1] 3x3 box blur
+    if(fBlur > 0 && mOverlayWidth >= 3 && mOverlayHeight >= 3)
     {
-        if(mOverlayWidth >= 3 && mOverlayHeight >= 3)
+        const int w = mOverlayWidth;
+        const int h = mOverlayHeight;
+        const int border = !mWideOutline.empty() ? 1 : 0;
+        const size_t area = (size_t)w * (size_t)h;
+
+        BoxBlurScratch& bs = GetBoxBlurScratch();
+        bs.planeA.resize(area);
+        if(fBlur > 1) bs.planeB.resize(area);
+        for(int k = 0; k < 3; ++k) bs.hbuf[k].resize((size_t)w);
+
+        BYTE* curPlane = bs.planeA.data();
+        const BYTE* ov = mpOverlayBuffer + border;
+        for(size_t p = 0; p < area; ++p)
+            curPlane[p] = ov[p * 2];
+
+        if(fBlur > 1)
         {
-            int pitch = mOverlayWidth * 2;
-
-            BYTE* tmp = DNew BYTE[pitch*mOverlayHeight];
-            if(!tmp) return(false);
-
-            memcpy(tmp, mpOverlayBuffer, pitch * mOverlayHeight);
-
-            int border = !mWideOutline.empty() ? 1 : 0;
-
-            // This could be done in a separated way and win some speed
-            for(ptrdiff_t j = 1; j < mOverlayHeight - 1; j++)
+            BYTE* nxtPlane = bs.planeB.data();
+            // Borders are untouched across passes; copy top/bottom/left/right once.
+            memcpy(nxtPlane, curPlane, (size_t)w);
+            memcpy(nxtPlane + (size_t)(h - 1) * (size_t)w, curPlane + (size_t)(h - 1) * (size_t)w, (size_t)w);
+            for(int j = 1; j < h - 1; ++j)
             {
-                BYTE* src = tmp + pitch * j + 2 + border;
-                BYTE* dst = mpOverlayBuffer + pitch * j + 2 + border;
-
-                for(ptrdiff_t i = 1; i < mOverlayWidth - 1; i++, src += 2, dst += 2)
-                {
-                    *dst = (src[-2-pitch] + (src[-pitch] << 1) + src[+2-pitch]
-                            + (src[-2] << 1) + (src[0] << 2) + (src[+2] << 1)
-                            + src[-2+pitch] + (src[+pitch] << 1) + src[+2+pitch]) >> 4;
-                }
+                nxtPlane[(size_t)j * (size_t)w] = curPlane[(size_t)j * (size_t)w];
+                nxtPlane[(size_t)j * (size_t)w + (size_t)(w - 1)] = curPlane[(size_t)j * (size_t)w + (size_t)(w - 1)];
             }
-
-            delete [] tmp;
         }
+
+        BYTE* srcPlane = bs.planeA.data();
+        BYTE* dstPlane = (fBlur > 1) ? bs.planeB.data() : nullptr;
+
+        for(int pass = 0; pass < fBlur; ++pass)
+        {
+            uint16_t* h0 = bs.hbuf[0].data();
+            uint16_t* h1 = bs.hbuf[1].data();
+            uint16_t* h2 = bs.hbuf[2].data();
+            ComputeH121(srcPlane, h0, w);
+            ComputeH121(srcPlane + w, h1, w);
+
+            const bool lastPass = (pass == fBlur - 1);
+            for(int j = 1; j < h - 1; ++j)
+            {
+                ComputeH121(srcPlane + (size_t)(j + 1) * (size_t)w, h2, w);
+                if(lastPass)
+                {
+                    BYTE* dstOv = mpOverlayBuffer + (size_t)j * (size_t)w * 2 + border;
+                    for(int i = 1; i < w - 1; ++i)
+                        dstOv[i * 2] = (BYTE)((h0[i] + (h1[i] << 1) + h2[i]) >> 4);
+                }
+                else
+                {
+                    CombineV121(h0, h1, h2, dstPlane + (size_t)j * (size_t)w, w);
+                }
+                uint16_t* tmp = h0; h0 = h1; h1 = h2; h2 = tmp;
+            }
+            if(!lastPass) std::swap(srcPlane, dstPlane);
+        }
+        if(bs.planeA.capacity() > (1u << 20)) std::vector<BYTE>().swap(bs.planeA);
+        if(bs.planeB.capacity() > (1u << 20)) std::vector<BYTE>().swap(bs.planeB);
     }
 
     return true;
@@ -898,27 +964,32 @@ bool Rasterizer::Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlur)
 
 static inline void pixmix(DWORD *dst, DWORD color, DWORD alpha)
 {
-    // coverage alpha is 6-bit (0..64); add a rounding term so the >> 6 rounds
-    // to nearest instead of truncating, which otherwise darkens mid tones.
-    DWORD a = (((alpha) * (color >> 24) + (1 << 5)) >> 6) & 0xff;
+    if (!alpha) return;
+    DWORD ca = color >> 24;
+    if (!ca) return;
+    DWORD a = (((alpha) * ca + (1 << 5)) >> 6) & 0xff;
     DWORD ia = 256 - a;
     a += 1;
 
-    *dst = ((((*dst & 0x00ff00ff) * ia + (color & 0x00ff00ff) * a) & 0xff00ff00) >> 8)
-           | ((((*dst & 0x0000ff00) * ia + (color & 0x0000ff00) * a) & 0x00ff0000) >> 8)
-           | ((((*dst >> 8) & 0x00ff0000) * ia) & 0xff000000);
+    DWORD d = *dst;
+    *dst = ((((d & 0x00ff00ff) * ia + (color & 0x00ff00ff) * a) & 0xff00ff00) >> 8)
+           | ((((d & 0x0000ff00) * ia + (color & 0x0000ff00) * a) & 0x00ff0000) >> 8)
+           | ((((d >> 8) & 0x00ff0000) * ia) & 0xff000000);
 }
 
 static inline void pixmix2(DWORD *dst, DWORD color, DWORD shapealpha, DWORD clipalpha)
 {
-    // shape*clip coverage is 12-bit (0..64*64); round to nearest on >> 12.
-    DWORD a = (((shapealpha) * (clipalpha) * (color >> 24) + (1 << 11)) >> 12) & 0xff;
+    if (!shapealpha || !clipalpha) return;
+    DWORD ca = color >> 24;
+    if (!ca) return;
+    DWORD a = (((shapealpha) * (clipalpha) * ca + (1 << 11)) >> 12) & 0xff;
     DWORD ia = 256 - a;
     a += 1;
 
-    *dst = ((((*dst & 0x00ff00ff) * ia + (color & 0x00ff00ff) * a) & 0xff00ff00) >> 8)
-           | ((((*dst & 0x0000ff00) * ia + (color & 0x0000ff00) * a) & 0x00ff0000) >> 8)
-           | ((((*dst >> 8) & 0x00ff0000) * ia) & 0xff000000);
+    DWORD d = *dst;
+    *dst = ((((d & 0x00ff00ff) * ia + (color & 0x00ff00ff) * a) & 0xff00ff00) >> 8)
+           | ((((d & 0x0000ff00) * ia + (color & 0x0000ff00) * a) & 0x00ff0000) >> 8)
+           | ((((d >> 8) & 0x00ff0000) * ia) & 0xff000000);
 }
 
 // a - b clamped to 0, in each 16-bit half, as PSUBUSW did.
@@ -928,6 +999,340 @@ static inline DWORD safe_subtract(DWORD a, DWORD b)
     const DWORD hi = (a >> 16) > (b >> 16) ? (a >> 16) - (b >> 16) : 0;
     return (hi << 16) | lo;
 }
+
+static inline DWORD safe_sub_byte(BYTE a, BYTE b)
+{
+    return a > b ? (DWORD)(a - b) : 0u;
+}
+
+#if defined(VSFM_HAVE_SSE2)
+static inline void pixmix_pair_sse2(DWORD* dst, __m128i cVec, __m128i zero, __m128i c256, __m128i c1,
+                                    DWORD a0, DWORD a1)
+{
+    __m128i aLo = _mm_set1_epi16((short)a0);
+    __m128i aHi = _mm_set1_epi16((short)a1);
+    __m128i aVec = _mm_unpacklo_epi64(aLo, aHi);
+    __m128i iaVec = _mm_sub_epi16(c256, aVec);
+    __m128i a1Vec = _mm_add_epi16(aVec, c1);
+    __m128i dVec = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)dst), zero);
+    __m128i res = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(dVec, iaVec), _mm_mullo_epi16(cVec, a1Vec)), 8);
+    _mm_storel_epi64((__m128i*)dst, _mm_packus_epi16(res, res));
+}
+#endif
+
+static inline void BlendSolidBodySpan(DWORD* dst, const BYTE* s, int wtStart, int wtEnd, DWORD color)
+{
+    const DWORD ca = color >> 24;
+    if (!ca || wtStart >= wtEnd) return;
+    int wt = wtStart;
+#if defined(VSFM_HAVE_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i c256 = _mm_set1_epi16(256);
+    const __m128i c1 = _mm_set1_epi16(1);
+    const DWORD rgb0 = color & 0x00ffffffu;
+    const __m128i cVec = _mm_unpacklo_epi8(_mm_set1_epi32((int)rgb0), zero);
+    for (; wt + 4 <= wtEnd; wt += 4)
+    {
+        const BYTE* p = s + wt * 2;
+        const DWORD s0 = p[0];
+        const DWORD s1 = p[2];
+        const DWORD s2 = p[4];
+        const DWORD s3 = p[6];
+        if ((s0 | s1 | s2 | s3) == 0) continue;
+        if (s0 | s1)
+            pixmix_pair_sse2(dst + wt, cVec, zero, c256, c1,
+                             ((s0 * ca + 32) >> 6) & 0xffu,
+                             ((s1 * ca + 32) >> 6) & 0xffu);
+        if (s2 | s3)
+            pixmix_pair_sse2(dst + wt + 2, cVec, zero, c256, c1,
+                             ((s2 * ca + 32) >> 6) & 0xffu,
+                             ((s3 * ca + 32) >> 6) & 0xffu);
+    }
+#endif
+    for (; wt < wtEnd; ++wt)
+    {
+        const DWORD cov = s[wt * 2];
+        if (cov) pixmix(&dst[wt], color, cov);
+    }
+}
+
+static inline void BlendSolidNoBodySpan(DWORD* dst, const BYTE* src, int wtStart, int wtEnd, DWORD color)
+{
+    const DWORD ca = color >> 24;
+    if (!ca || wtStart >= wtEnd) return;
+    int wt = wtStart;
+#if defined(VSFM_HAVE_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i c256 = _mm_set1_epi16(256);
+    const __m128i c1 = _mm_set1_epi16(1);
+    const DWORD rgb0 = color & 0x00ffffffu;
+    const __m128i cVec = _mm_unpacklo_epi8(_mm_set1_epi32((int)rgb0), zero);
+    for (; wt + 4 <= wtEnd; wt += 4)
+    {
+        const BYTE* p = src + wt * 2;
+        const DWORD s0 = safe_sub_byte(p[1], p[0]);
+        const DWORD s1 = safe_sub_byte(p[3], p[2]);
+        const DWORD s2 = safe_sub_byte(p[5], p[4]);
+        const DWORD s3 = safe_sub_byte(p[7], p[6]);
+        if ((s0 | s1 | s2 | s3) == 0) continue;
+        if (s0 | s1)
+            pixmix_pair_sse2(dst + wt, cVec, zero, c256, c1,
+                             ((s0 * ca + 32) >> 6) & 0xffu,
+                             ((s1 * ca + 32) >> 6) & 0xffu);
+        if (s2 | s3)
+            pixmix_pair_sse2(dst + wt + 2, cVec, zero, c256, c1,
+                             ((s2 * ca + 32) >> 6) & 0xffu,
+                             ((s3 * ca + 32) >> 6) & 0xffu);
+    }
+#endif
+    for (; wt < wtEnd; ++wt)
+    {
+        const DWORD cov = safe_sub_byte(src[wt * 2 + 1], src[wt * 2]);
+        if (cov) pixmix(&dst[wt], color, cov);
+    }
+}
+
+static inline void BlendSolidClipBodySpan(DWORD* dst, const BYTE* s, const BYTE* clipRow,
+                                          int wtStart, int wtEnd, DWORD color)
+{
+    const DWORD ca = color >> 24;
+    if (!ca || wtStart >= wtEnd) return;
+    int wt = wtStart;
+#if defined(VSFM_HAVE_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i c256 = _mm_set1_epi16(256);
+    const __m128i c1 = _mm_set1_epi16(1);
+    const DWORD rgb0 = color & 0x00ffffffu;
+    const __m128i cVec = _mm_unpacklo_epi8(_mm_set1_epi32((int)rgb0), zero);
+    for (; wt + 4 <= wtEnd; wt += 4)
+    {
+        const BYTE* p = s + wt * 2;
+        const DWORD s0 = p[0];
+        const DWORD s1 = p[2];
+        const DWORD s2 = p[4];
+        const DWORD s3 = p[6];
+        if ((s0 | s1 | s2 | s3) == 0) continue;
+        uint32_t cchunk;
+        memcpy(&cchunk, clipRow + wt, 4);
+        if (cchunk == 0) continue;
+        const DWORD m0 = s0 * (cchunk & 0xffu);
+        const DWORD m1 = s1 * ((cchunk >> 8) & 0xffu);
+        const DWORD m2 = s2 * ((cchunk >> 16) & 0xffu);
+        const DWORD m3 = s3 * ((cchunk >> 24) & 0xffu);
+        if (m0 | m1)
+            pixmix_pair_sse2(dst + wt, cVec, zero, c256, c1,
+                             ((m0 * ca + 2048) >> 12) & 0xffu,
+                             ((m1 * ca + 2048) >> 12) & 0xffu);
+        if (m2 | m3)
+            pixmix_pair_sse2(dst + wt + 2, cVec, zero, c256, c1,
+                             ((m2 * ca + 2048) >> 12) & 0xffu,
+                             ((m3 * ca + 2048) >> 12) & 0xffu);
+    }
+#endif
+    for (; wt < wtEnd; ++wt)
+    {
+        const DWORD cov = s[wt * 2];
+        const DWORD cl = clipRow[wt];
+        if (cov && cl) pixmix2(&dst[wt], color, cov, cl);
+    }
+}
+
+static inline void BlendSolidClipNoBodySpan(DWORD* dst, const BYTE* src, const BYTE* clipRow,
+                                            int wtStart, int wtEnd, DWORD color)
+{
+    const DWORD ca = color >> 24;
+    if (!ca || wtStart >= wtEnd) return;
+    int wt = wtStart;
+#if defined(VSFM_HAVE_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i c256 = _mm_set1_epi16(256);
+    const __m128i c1 = _mm_set1_epi16(1);
+    const DWORD rgb0 = color & 0x00ffffffu;
+    const __m128i cVec = _mm_unpacklo_epi8(_mm_set1_epi32((int)rgb0), zero);
+    for (; wt + 4 <= wtEnd; wt += 4)
+    {
+        uint32_t cchunk;
+        memcpy(&cchunk, clipRow + wt, 4);
+        if (cchunk == 0) continue;
+        const BYTE* p = src + wt * 2;
+        const DWORD m0 = safe_sub_byte(p[1], p[0]) * (cchunk & 0xffu);
+        const DWORD m1 = safe_sub_byte(p[3], p[2]) * ((cchunk >> 8) & 0xffu);
+        const DWORD m2 = safe_sub_byte(p[5], p[4]) * ((cchunk >> 16) & 0xffu);
+        const DWORD m3 = safe_sub_byte(p[7], p[6]) * ((cchunk >> 24) & 0xffu);
+        if ((m0 | m1 | m2 | m3) == 0) continue;
+        if (m0 | m1)
+            pixmix_pair_sse2(dst + wt, cVec, zero, c256, c1,
+                             ((m0 * ca + 2048) >> 12) & 0xffu,
+                             ((m1 * ca + 2048) >> 12) & 0xffu);
+        if (m2 | m3)
+            pixmix_pair_sse2(dst + wt + 2, cVec, zero, c256, c1,
+                             ((m2 * ca + 2048) >> 12) & 0xffu,
+                             ((m3 * ca + 2048) >> 12) & 0xffu);
+    }
+#endif
+    for (; wt < wtEnd; ++wt)
+    {
+        const DWORD cov = safe_sub_byte(src[wt * 2 + 1], src[wt * 2]);
+        const DWORD cl = clipRow[wt];
+        if (cov && cl) pixmix2(&dst[wt], color, cov, cl);
+    }
+}
+
+static inline std::vector<BYTE>& GetClipRowScratch()
+{
+    thread_local std::vector<BYTE> buf;
+    return buf;
+}
+
+#ifdef _VSMOD
+#define vsfm_div_255_fast(x) (((x) + 1 + (((x) + 1) >> 8)) >> 8)
+
+template<bool IsBody, bool HasClip>
+static inline void BlendGradRowSpan(DWORD* dst, const BYTE* s, const BYTE* clipRow, BYTE uniformClip,
+                                    int wtStart, int wtEnd, int rowH, const MOD_GRADIENT& mg, int typ)
+{
+    if (wtStart >= wtEnd) return;
+    if (HasClip && !clipRow && uniformClip == 0) return;
+
+    const int mode = mg.mode[typ];
+    if (mode == 0)
+    {
+        const DWORD col = mg.colors[typ] | (mg.alphas[typ] << 24);
+        if (!HasClip || (!clipRow && uniformClip == 0x40))
+        {
+            if (IsBody) BlendSolidBodySpan(dst, s, wtStart, wtEnd, col);
+            else BlendSolidNoBodySpan(dst, s, wtStart, wtEnd, col);
+        }
+        else if (clipRow)
+        {
+            if (IsBody) BlendSolidClipBodySpan(dst, s, clipRow, wtStart, wtEnd, col);
+            else BlendSolidClipNoBodySpan(dst, s, clipRow, wtStart, wtEnd, col);
+        }
+        else
+        {
+            for (int wt = wtStart; wt < wtEnd; ++wt)
+            {
+                const DWORD cov = IsBody ? s[wt * 2] : safe_sub_byte(s[wt * 2 + 1], s[wt * 2]);
+                if (cov) pixmix2(&dst[wt], col, cov, uniformClip);
+            }
+        }
+        return;
+    }
+
+    if (mode == 2)
+    {
+        const MOD_PNGIMAGE& img = mg.b_images[typ];
+        const long long w = img.width, h_img = img.height;
+        if (w <= 0 || h_img <= 0) return;
+
+        long long wy = ((long long)rowH + img.yoffset + mg.clipDiff) % h_img;
+        if (wy < 0) wy += h_img;
+        const int ty = (int)wy;
+        const bool nlastpixy = (ty < img.height - 1);
+        const BYTE* const row1 = img.pointer[img.height - 1 - ty];
+        const BYTE* const row2 = nlastpixy ? img.pointer[img.height - ty - 2] : nullptr;
+
+        long long wx = ((long long)wtStart + mg.xoffset + img.xoffset) % w;
+        if (wx < 0) wx += w;
+        int tx = (int)wx;
+        const int wInt = (int)w;
+        const int bpp = img.bpp;
+        const int subx = mg.subpixx;
+        const int suby = mg.subpixy;
+        const int isubx = 8 - subx;
+        const int isuby = 8 - suby;
+        const int imgAlpha = img.alpha;
+        const int fadMul = 0xff - mg.fadalpha;
+        const bool noSubpix = (subx == 0 && suby == 0);
+        const bool uniformFullClip = HasClip && !clipRow && uniformClip == 0x40;
+
+        for (int wt = wtStart; wt < wtEnd; ++wt)
+        {
+            const DWORD cov = IsBody ? s[wt * 2] : safe_sub_byte(s[wt * 2 + 1], s[wt * 2]);
+            const DWORD cl = HasClip ? (clipRow ? clipRow[wt] : uniformClip) : 0x40u;
+            if (cov && (!HasClip || cl))
+            {
+                const BYTE* dst11 = row1 + tx * bpp;
+                BYTE r = dst11[0];
+                BYTE g = dst11[1];
+                BYTE b = dst11[2];
+                BYTE a = (bpp == 4) ? dst11[3] : 0xFF;
+
+                if (!noSubpix || (tx == 0 && nlastpixy))
+                {
+                    const bool nlastpixx = (tx > 0);
+                    if (nlastpixx && !nlastpixy)
+                    {
+                        const BYTE* dst12 = dst11 - bpp;
+                        r = (BYTE)((r * isubx + dst12[0] * subx) >> 3);
+                        g = (BYTE)((g * isubx + dst12[1] * subx) >> 3);
+                        b = (BYTE)((b * isubx + dst12[2] * subx) >> 3);
+                        if (bpp == 4) a = (BYTE)((a * isubx + dst12[3] * subx) >> 3);
+                    }
+                    else if (nlastpixy && !nlastpixx)
+                    {
+                        const BYTE* dst21 = row2 + tx * bpp;
+                        r = (BYTE)((r * suby + dst21[0] * isuby) >> 3);
+                        g = (BYTE)((g * suby + dst21[1] * isuby) >> 3);
+                        b = (BYTE)((b * suby + dst21[2] * isuby) >> 3);
+                        if (bpp == 4) a = (BYTE)((a * suby + dst21[3] * isuby) >> 3);
+                    }
+                    else if (nlastpixy && nlastpixx)
+                    {
+                        const BYTE* dst12 = dst11 - bpp;
+                        const BYTE* dst21 = row2 + tx * bpp;
+                        const BYTE* dst22 = dst21 - bpp;
+                        r = (BYTE)((((dst21[0] * isubx + dst22[0] * subx) >> 3) * suby + ((r * isubx + dst12[0] * subx) >> 3) * isuby) >> 3);
+                        g = (BYTE)((((dst21[1] * isubx + dst22[1] * subx) >> 3) * suby + ((g * isubx + dst12[1] * subx) >> 3) * isuby) >> 3);
+                        b = (BYTE)((((dst21[2] * isubx + dst22[2] * subx) >> 3) * suby + ((b * isubx + dst12[2] * subx) >> 3) * isuby) >> 3);
+                        if (bpp == 4) a = (BYTE)((((dst21[3] * isubx + dst22[3] * subx) >> 3) * suby + ((a * isubx + dst12[3] * subx) >> 3) * isuby) >> 3);
+                    }
+                }
+                const BYTE al = (BYTE)vsfm_div_255_fast(vsfm_div_255_fast(a * imgAlpha) * fadMul);
+                const DWORD colorb = ((DWORD)al << 24) | ((DWORD)r << 16) | ((DWORD)g << 8) | (DWORD)b;
+                if (!HasClip || uniformFullClip) pixmix(&dst[wt], colorb, cov);
+                else pixmix2(&dst[wt], colorb, cov, cl);
+            }
+            if (++tx == wInt) tx = 0;
+        }
+        return;
+    }
+
+    if (mode == 1)
+    {
+        const double y = (double)rowH / (double)mg.height;
+        const double ny = 1.0 - y;
+        const double invWDiv = (double)mg.width;
+        const int xoff = mg.xoffset;
+        const DWORD c0 = mg.color[typ][0], c1 = mg.color[typ][1], c2 = mg.color[typ][2], c3 = mg.color[typ][3];
+        const DWORD c00 = c0 & 0xff, c10 = c1 & 0xff, c20 = c2 & 0xff, c30 = c3 & 0xff;
+        const DWORD c01 = (c0 >> 8) & 0xff, c11 = (c1 >> 8) & 0xff, c21 = (c2 >> 8) & 0xff, c31 = (c3 >> 8) & 0xff;
+        const DWORD c02 = (c0 >> 16) & 0xff, c12 = (c1 >> 16) & 0xff, c22 = (c2 >> 16) & 0xff, c32 = (c3 >> 16) & 0xff;
+        const BYTE a0 = mg.alpha[typ][0], a1 = mg.alpha[typ][1], a2 = mg.alpha[typ][2], a3 = mg.alpha[typ][3];
+        const DWORD fadMul = 0xffu - mg.fadalpha;
+        const bool uniformFullClip = HasClip && !clipRow && uniformClip == 0x40;
+
+        for (int wt = wtStart; wt < wtEnd; ++wt)
+        {
+            const DWORD cov = IsBody ? s[wt * 2] : safe_sub_byte(s[wt * 2 + 1], s[wt * 2]);
+            const DWORD cl = HasClip ? (clipRow ? clipRow[wt] : uniformClip) : 0x40u;
+            if (!cov || (HasClip && !cl)) continue;
+
+            const double x = ((double)wt + xoff) / invWDiv;
+            const double nx = 1.0 - x;
+            DWORD colorb =
+                ((DWORD)(c00 * nx * y + c10 * x * y + c20 * ny * nx + c30 * x * ny) & 0xff)
+                | (((DWORD)(c01 * nx * y + c11 * x * y + c21 * ny * nx + c31 * x * ny) & 0xff) << 8)
+                | (((DWORD)(c02 * nx * y + c12 * x * y + c22 * ny * nx + c32 * x * ny) & 0xff) << 16);
+            const DWORD al = (DWORD)(a0 * nx * y + a1 * x * y + a2 * ny * nx + a3 * x * ny) & 0xff;
+            colorb |= (((0xff - al) * fadMul) & 0xff00) << 16;
+
+            if (!HasClip || uniformFullClip) pixmix(&dst[wt], colorb, cov);
+            else pixmix2(&dst[wt], colorb, cov, cl);
+        }
+    }
+}
+#endif
 
 /* The column at which a karaoke colour switch happens, clamped to the row.
  * Upstream clamped it only from above; a switch point far to the left (a
@@ -942,68 +1347,48 @@ static inline int SwitchColumn(const RasterizerNfo& rnfo)
 void Rasterizer::Draw_noAlpha_spFF_Body(RasterizerNfo& rnfo)
 {
     int h = rnfo.h;
-    int color = rnfo.color;
+    DWORD color = rnfo.color;
+    if (!(color >> 24)) return;
 
-    const DWORD* sw = rnfo.sw;
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-    // The <<6 is due to pixmix expecting the alpha parameter to be
-    // the multiplication of two 6-bit unsigned numbers but we
-    // only have one here. (No alpha mask.)
     while(h--)
     {
-        for(int wt = 0; wt < rnfo.w; ++wt)
-            pixmix(&dst[wt], color, s[wt*2]);
+        BlendSolidBodySpan(dst, s, 0, rnfo.w, color);
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
-}//Draw_noAlpha_spFF_Body(w,h,color,spd.pitch,dst,s);
+}
 
 void Rasterizer::Draw_noAlpha_spFF_noBody(RasterizerNfo& rnfo)
 {
     int h = rnfo.h;
-    int color = rnfo.color;
+    DWORD color = rnfo.color;
+    if (!(color >> 24)) return;
 
-    const DWORD* sw = rnfo.sw;
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-    // src contains two different bitmaps, interlaced per pixel.
-    // The first stored is the fill, the second is the widened
-    // fill region created by CreateWidenedRegion().
-    // Since we're drawing only the border, we must otain that
-    // by subtracting the fill from the widened region. The
-    // subtraction must be saturating since the widened region
-    // pixel value can be smaller than the fill value.
-    // This happens when blur edges is used.
     while(h--)
     {
-        for(int wt = 0; wt < rnfo.w; ++wt)
-            pixmix(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]));
+        BlendSolidNoBodySpan(dst, src, 0, rnfo.w, color);
         src += 2 * rnfo.overlayp;
-
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
-}//Draw_noAlpha_spFF_noBody(w,h,color,spd.pitch,dst,src);
+}
 
 void Rasterizer::Draw_noAlpha_sp_Body(RasterizerNfo& rnfo)
 {
     int h = rnfo.h;
-
-    int color = rnfo.color;
-
+    DWORD color = rnfo.color;
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-    // xo is the offset (usually negative) we have moved into the image
-    // So if we have passed the switchpoint (?) switch to another colour
-    // (So switchpts stores both colours *and* coordinates?)
     int gran = SwitchColumn(rnfo);
-    int color2 = rnfo.sw[2];
+    DWORD color2 = rnfo.sw[2];
+    if (!(color >> 24) && !(color2 >> 24)) return;
     while(h--)
     {
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix(&dst[wt], color, s[wt*2]);
-        for(int wt = gran; wt < rnfo.w; ++wt)
-            pixmix(&dst[wt], color2, s[wt*2]);
+        BlendSolidBodySpan(dst, s, 0, gran, color);
+        BlendSolidBodySpan(dst, s, gran, rnfo.w, color2);
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
@@ -1012,19 +1397,16 @@ void Rasterizer::Draw_noAlpha_sp_Body(RasterizerNfo& rnfo)
 void Rasterizer::Draw_noAlpha_sp_noBody(RasterizerNfo& rnfo)
 {
     int h = rnfo.h;
-    int color = rnfo.color;
-
-
+    DWORD color = rnfo.color;
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
     int gran = SwitchColumn(rnfo);
-    int color2 = rnfo.sw[2];
+    DWORD color2 = rnfo.sw[2];
+    if (!(color >> 24) && !(color2 >> 24)) return;
     while(h--)
     {
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]));
-        for(int wt = gran; wt < rnfo.w; ++wt)
-            pixmix(&dst[wt], color2, safe_subtract(src[wt*2+1], src[wt*2]));
+        BlendSolidNoBodySpan(dst, src, 0, gran, color);
+        BlendSolidNoBodySpan(dst, src, gran, rnfo.w, color2);
         src += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
@@ -1032,148 +1414,184 @@ void Rasterizer::Draw_noAlpha_sp_noBody(RasterizerNfo& rnfo)
 
 void Rasterizer::Draw_Alpha_spFF_Body(RasterizerNfo& rnfo)
 {
-#ifdef _VSMOD // patch m006. moveable vector clip
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-#else
-    BYTE* am = rnfo.am;
-#endif
     int h = rnfo.h;
-    int color = rnfo.color;
+    DWORD color = rnfo.color;
+    if (!(color >> 24)) return;
 
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-    // Both s and am contain 6-bit bitmaps of two different
-    // alpha masks; s is the subtitle shape and am is the
-    // clipping mask.
-    // Multiplying them together yields a 12-bit number.
-    // I think some imprecision is introduced here??
+#ifdef _VSMOD
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < rnfo.w) scratch.resize((size_t)rnfo.w);
     while(h--)
     {
-        for(int wt = 0; wt < rnfo.w; ++wt)
-#ifdef _VSMOD // patch m006. moveable vector clip
-            pixmix2(&dst[wt], color, s[wt*2], mod_vc.GetAlphaValue(wt, h));
-#else
-            pixmix2(&dst[wt], color, s[wt*2], am[wt]);
-        am += rnfo.spdw;
-#endif
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, rnfo.w, scratch.data(), uniform);
+        if (clipRow)
+            BlendSolidClipBodySpan(dst, s, clipRow, 0, rnfo.w, color);
+        else if (uniform == 0x40)
+            BlendSolidBodySpan(dst, s, 0, rnfo.w, color);
+        else if (uniform != 0)
+            for(int wt = 0; wt < rnfo.w; ++wt)
+                if (s[wt * 2]) pixmix2(&dst[wt], color, s[wt * 2], uniform);
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
+#else
+    BYTE* am = rnfo.am;
+    while(h--)
+    {
+        BlendSolidClipBodySpan(dst, s, am, 0, rnfo.w, color);
+        am += rnfo.spdw;
+        s += 2 * rnfo.overlayp;
+        dst = (DWORD*)((char *)dst + rnfo.pitch);
+    }
+#endif
 }
 
 void Rasterizer::Draw_Alpha_spFF_noBody(RasterizerNfo& rnfo)
 {
-#ifdef _VSMOD // patch m006. moveable vector clip
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-#else
-    BYTE* am = rnfo.am;
-#endif
     int h = rnfo.h;
-    int color = rnfo.color;
+    DWORD color = rnfo.color;
+    if (!(color >> 24)) return;
 
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-
+#ifdef _VSMOD
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < rnfo.w) scratch.resize((size_t)rnfo.w);
     while(h--)
     {
-        for(int wt = 0; wt < rnfo.w; ++wt)
-#ifdef _VSMOD // patch m006. moveable vector clip
-            pixmix2(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]), mod_vc.GetAlphaValue(wt, h));
-#else
-            pixmix2(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]), am[wt]);
-        am += rnfo.spdw;
-#endif
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, rnfo.w, scratch.data(), uniform);
+        if (clipRow)
+            BlendSolidClipNoBodySpan(dst, src, clipRow, 0, rnfo.w, color);
+        else if (uniform == 0x40)
+            BlendSolidNoBodySpan(dst, src, 0, rnfo.w, color);
+        else if (uniform != 0)
+            for(int wt = 0; wt < rnfo.w; ++wt) {
+                DWORD cov = safe_sub_byte(src[wt * 2 + 1], src[wt * 2]);
+                if (cov) pixmix2(&dst[wt], color, cov, uniform);
+            }
         src += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
+#else
+    BYTE* am = rnfo.am;
+    while(h--)
+    {
+        BlendSolidClipNoBodySpan(dst, src, am, 0, rnfo.w, color);
+        am += rnfo.spdw;
+        src += 2 * rnfo.overlayp;
+        dst = (DWORD*)((char *)dst + rnfo.pitch);
+    }
+#endif
 }
 
 void Rasterizer::Draw_Alpha_sp_Body(RasterizerNfo& rnfo)
 {
-#ifdef _VSMOD // patch m006. moveable vector clip
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-#else
-    BYTE* am = rnfo.am;
-#endif
     int h = rnfo.h;
-    int color = rnfo.color;
-
-
+    DWORD color = rnfo.color;
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-
     int gran = SwitchColumn(rnfo);
-    int color2 = rnfo.sw[2];
+    DWORD color2 = rnfo.sw[2];
+    if (!(color >> 24) && !(color2 >> 24)) return;
+#ifdef _VSMOD
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < rnfo.w) scratch.resize((size_t)rnfo.w);
     while(h--)
     {
-#ifdef _VSMOD // patch m006. moveable vector clip
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix2(&dst[wt], color, s[wt*2], mod_vc.GetAlphaValue(wt, h));
-        for(int wt = gran; wt < rnfo.w; ++wt)
-            pixmix2(&dst[wt], color2, s[wt*2], mod_vc.GetAlphaValue(wt, h));
-#else
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix2(&dst[wt], color, s[wt*2], am[wt]);
-        for(int wt = gran; wt < rnfo.w; ++wt)
-            pixmix2(&dst[wt], color2, s[wt*2], am[wt]);
-        am += rnfo.spdw;
-#endif
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, rnfo.w, scratch.data(), uniform);
+        if (clipRow)
+        {
+            BlendSolidClipBodySpan(dst, s, clipRow, 0, gran, color);
+            BlendSolidClipBodySpan(dst, s, clipRow, gran, rnfo.w, color2);
+        }
+        else if (uniform == 0x40)
+        {
+            BlendSolidBodySpan(dst, s, 0, gran, color);
+            BlendSolidBodySpan(dst, s, gran, rnfo.w, color2);
+        }
+        else if (uniform != 0)
+        {
+            for(int wt = 0; wt < gran; ++wt)
+                if (s[wt * 2]) pixmix2(&dst[wt], color, s[wt * 2], uniform);
+            for(int wt = gran; wt < rnfo.w; ++wt)
+                if (s[wt * 2]) pixmix2(&dst[wt], color2, s[wt * 2], uniform);
+        }
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
+#else
+    BYTE* am = rnfo.am;
+    while(h--)
+    {
+        BlendSolidClipBodySpan(dst, s, am, 0, gran, color);
+        BlendSolidClipBodySpan(dst, s, am, gran, rnfo.w, color2);
+        am += rnfo.spdw;
+        s += 2 * rnfo.overlayp;
+        dst = (DWORD*)((char *)dst + rnfo.pitch);
+    }
+#endif
 }
 
 void Rasterizer::Draw_Alpha_sp_noBody(RasterizerNfo& rnfo)
 {
-#ifdef _VSMOD // patch m006. moveable vector clip
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-#else
-    BYTE* am = rnfo.am;
-#endif
     int h = rnfo.h;
-
     DWORD color = rnfo.color;
-
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-
     int gran = SwitchColumn(rnfo);
-    int color2 = rnfo.sw[2];
+    if (!(color >> 24)) return;
+#ifdef _VSMOD
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < rnfo.w) scratch.resize((size_t)rnfo.w);
     while(h--)
     {
-#ifdef _VSMOD // patch m006. moveable vector clip
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix2(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]), mod_vc.GetAlphaValue(wt, h));
-        for(int wt = gran; wt < rnfo.w; ++wt)
-            pixmix2(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]), mod_vc.GetAlphaValue(wt, h));
-#else
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix2(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]), am[wt]);
-        for(int wt = gran; wt < rnfo.w; ++wt)
-            pixmix2(&dst[wt], color, safe_subtract(src[wt*2+1], src[wt*2]), am[wt]);
-        am += rnfo.spdw;
-#endif
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, rnfo.w, scratch.data(), uniform);
+        if (clipRow)
+            BlendSolidClipNoBodySpan(dst, src, clipRow, 0, rnfo.w, color);
+        else if (uniform == 0x40)
+            BlendSolidNoBodySpan(dst, src, 0, rnfo.w, color);
+        else if (uniform != 0)
+            for(int wt = 0; wt < rnfo.w; ++wt) {
+                DWORD cov = safe_sub_byte(src[wt * 2 + 1], src[wt * 2]);
+                if (cov) pixmix2(&dst[wt], color, cov, uniform);
+            }
         src += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
+#else
+    BYTE* am = rnfo.am;
+    while(h--)
+    {
+        BlendSolidClipNoBodySpan(dst, src, am, 0, rnfo.w, color);
+        am += rnfo.spdw;
+        src += 2 * rnfo.overlayp;
+        dst = (DWORD*)((char *)dst + rnfo.pitch);
+    }
+#endif
 }
 
 #ifdef _VSMOD // patch m004. gradient colors
 void Rasterizer::Draw_Grad_noAlpha_spFF_Body(RasterizerNfo& rnfo)
 {
-    double hfull = (double)rnfo.h;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
     int typ = rnfo.typ;
-
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-
     int h = rnfo.h;
     int w = rnfo.w;
     while(h--)
     {
-        for(int wt = 0; wt < w; ++wt)
-            pixmix(&dst[wt], mod_grad.getmixcolor(wt, h, typ), s[wt*2]);
+        BlendGradRowSpan<true, false>(dst, s, nullptr, 0x40, 0, w, h, mod_grad, typ);
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
@@ -1181,42 +1599,32 @@ void Rasterizer::Draw_Grad_noAlpha_spFF_Body(RasterizerNfo& rnfo)
 
 void Rasterizer::Draw_Grad_noAlpha_spFF_noBody(RasterizerNfo& rnfo)
 {
-    double hfull = (double)rnfo.h;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
     int typ = rnfo.typ;
-
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-
     int h = rnfo.h;
     int w = rnfo.w;
     while(h--)
     {
-        for(int wt = 0; wt < w; ++wt)
-            pixmix(&dst[wt], mod_grad.getmixcolor(wt, h, typ), safe_subtract(src[wt*2+1], src[wt*2]));
+        BlendGradRowSpan<false, false>(dst, src, nullptr, 0x40, 0, w, h, mod_grad, typ);
         src += 2 * rnfo.overlayp;
-
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
 }
 
 void Rasterizer::Draw_Grad_noAlpha_sp_Body(RasterizerNfo& rnfo)
 {
-    double hfull = (double)rnfo.h;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
-
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-
     int h = rnfo.h;
     int w = rnfo.w;
     int gran = SwitchColumn(rnfo);
     while(h--)
     {
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix(&dst[wt], mod_grad.getmixcolor(wt, h, 0), s[wt*2]);
-        for(int wt = gran; wt < w; ++wt)
-            pixmix(&dst[wt], mod_grad.getmixcolor(wt, h, 1), s[wt*2]);
+        BlendGradRowSpan<true, false>(dst, s, nullptr, 0x40, 0, gran, h, mod_grad, 0);
+        BlendGradRowSpan<true, false>(dst, s, nullptr, 0x40, gran, w, h, mod_grad, 1);
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
@@ -1224,63 +1632,58 @@ void Rasterizer::Draw_Grad_noAlpha_sp_Body(RasterizerNfo& rnfo)
 
 void Rasterizer::Draw_Grad_noAlpha_sp_noBody(RasterizerNfo& rnfo)
 {
-    double hfull = (double)rnfo.h;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
-
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-
     int h = rnfo.h;
     int w = rnfo.w;
     int gran = SwitchColumn(rnfo);
     while(h--)
     {
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix(&dst[wt], mod_grad.getmixcolor(wt, h, 0), safe_subtract(src[wt*2+1], src[wt*2]));
-        for(int wt = gran; wt < w; ++wt)
-            pixmix(&dst[wt], mod_grad.getmixcolor(wt, h, 1), safe_subtract(src[wt*2+1], src[wt*2]));
+        BlendGradRowSpan<false, false>(dst, src, nullptr, 0x40, 0, gran, h, mod_grad, 0);
+        BlendGradRowSpan<false, false>(dst, src, nullptr, 0x40, gran, w, h, mod_grad, 1);
         src += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
 }
 
 void Rasterizer::Draw_Grad_Alpha_spFF_Body(RasterizerNfo& rnfo)
-//(int w, int h, int overlayp, int typ, MOD_GRADIENT& mod_grad, int pitch, DWORD* dst, const BYTE* s, MOD_MOVEVC& mod_vc)
 {
-    double hfull = (double)rnfo.h;
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
     int typ = rnfo.typ;
     int h = rnfo.h;
     int w = rnfo.w;
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < w) scratch.resize((size_t)w);
     while(h--)
     {
-        for(int wt = 0; wt < w; ++wt)
-            pixmix2(&dst[wt], mod_grad.getmixcolor(wt, h, typ), s[wt*2], mod_vc.GetAlphaValue(wt, h));
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, w, scratch.data(), uniform);
+        BlendGradRowSpan<true, true>(dst, s, clipRow, uniform, 0, w, h, mod_grad, typ);
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
 }
 
 void Rasterizer::Draw_Grad_Alpha_spFF_noBody(RasterizerNfo& rnfo)
-//(int w, int h, int overlayp, int typ, MOD_GRADIENT& mod_grad, int pitch, DWORD* dst, const BYTE* src, MOD_MOVEVC& mod_vc)
 {
-    double hfull = (double)rnfo.h;
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
     int typ = rnfo.typ;
     int h = rnfo.h;
     int w = rnfo.w;
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < w) scratch.resize((size_t)w);
     while(h--)
     {
-        for(int wt = 0; wt < w; ++wt)
-            pixmix2(&dst[wt], mod_grad.getmixcolor(wt, h, typ), safe_subtract(src[wt*2+1], src[wt*2]), mod_vc.GetAlphaValue(wt, h));
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, w, scratch.data(), uniform);
+        BlendGradRowSpan<false, true>(dst, src, clipRow, uniform, 0, w, h, mod_grad, typ);
         src += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
@@ -1288,22 +1691,21 @@ void Rasterizer::Draw_Grad_Alpha_spFF_noBody(RasterizerNfo& rnfo)
 
 void Rasterizer::Draw_Grad_Alpha_sp_Body(RasterizerNfo& rnfo)
 {
-    double hfull = (double)rnfo.h;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
     BYTE* s = rnfo.s;
     DWORD* dst = rnfo.dst;
-
     int h = rnfo.h;
     int w = rnfo.w;
     int gran = SwitchColumn(rnfo);
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < w) scratch.resize((size_t)w);
     while(h--)
     {
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix2(&dst[wt], mod_grad.getmixcolor(wt, h, 0), s[wt*2], mod_vc.GetAlphaValue(wt, h));
-        for(int wt = gran; wt < w; ++wt)
-            pixmix2(&dst[wt], mod_grad.getmixcolor(wt, h, 1), s[wt*2], mod_vc.GetAlphaValue(wt, h));
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, w, scratch.data(), uniform);
+        BlendGradRowSpan<true, true>(dst, s, clipRow, uniform, 0, gran, h, mod_grad, 0);
+        BlendGradRowSpan<true, true>(dst, s, clipRow, uniform, gran, w, h, mod_grad, 1);
         s += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
@@ -1311,22 +1713,21 @@ void Rasterizer::Draw_Grad_Alpha_sp_Body(RasterizerNfo& rnfo)
 
 void Rasterizer::Draw_Grad_Alpha_sp_noBody(RasterizerNfo& rnfo)
 {
-    double hfull = (double)rnfo.h;
-    MOD_GRADIENT mod_grad = rnfo.mod_grad;
-    MOD_MOVEVC mod_vc = rnfo.mod_vc;
-
+    const MOD_GRADIENT& mod_grad = *rnfo.mod_grad;
+    const MOD_MOVEVC& mod_vc = *rnfo.mod_vc;
     BYTE* src = rnfo.src;
     DWORD* dst = rnfo.dst;
-
     int h = rnfo.h;
     int w = rnfo.w;
     int gran = SwitchColumn(rnfo);
+    auto& scratch = GetClipRowScratch();
+    if ((int)scratch.size() < w) scratch.resize((size_t)w);
     while(h--)
     {
-        for(int wt = 0; wt < gran; ++wt)
-            pixmix2(&dst[wt], mod_grad.getmixcolor(wt, h, 0), safe_subtract(src[wt*2+1], src[wt*2]), mod_vc.GetAlphaValue(wt, h));
-        for(int wt = gran; wt < w; ++wt)
-            pixmix2(&dst[wt], mod_grad.getmixcolor(wt, h, 1), safe_subtract(src[wt*2+1], src[wt*2]), mod_vc.GetAlphaValue(wt, h));
+        BYTE uniform = 0;
+        const BYTE* clipRow = mod_vc.GetRowAlpha(h, w, scratch.data(), uniform);
+        BlendGradRowSpan<false, true>(dst, src, clipRow, uniform, 0, gran, h, mod_grad, 0);
+        BlendGradRowSpan<false, true>(dst, src, clipRow, uniform, gran, w, h, mod_grad, 1);
         src += 2 * rnfo.overlayp;
         dst = (DWORD*)((char *)dst + rnfo.pitch);
     }
@@ -1400,7 +1801,7 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, BYTE* pAlphaMask, int x
 #ifdef _VSMOD // patch m006. moveable vector clip
     mod_vc.hfull = h;
     mod_vc.curpos = CPoint(x, y);
-    mod_vc.alphamask = pAlphaMask + spd.w * y + x;
+    mod_vc.alphamask = pAlphaMask ? (pAlphaMask + spd.w * y + x) : NULL;
 #endif
 
     // fill rasterize info
@@ -1425,14 +1826,14 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, BYTE* pAlphaMask, int x
     // widened regions which contain both border and fill in one.
     rnfo.s = fBorder ? (rnfo.src + 1) : rnfo.src;
 #ifdef _VSMOD // patch m006. moveable vector clip
-    rnfo.mod_vc = mod_vc;
-    rnfo.mod_grad = mod_grad;
-    rnfo.mod_grad.width = mOverlayWidth;
-    rnfo.mod_grad.height = mOverlayHeight;
-    rnfo.mod_grad.xoffset = xo;
-    rnfo.mod_grad.yoffset = yo;
+    mod_grad.width = mOverlayWidth;
+    mod_grad.height = mOverlayHeight;
+    mod_grad.xoffset = xo;
+    mod_grad.yoffset = yo;
+    mod_grad.clipDiff = clipRect.bottom < yBeforeClip + mOverlayHeight ? yBeforeClip + mOverlayHeight - clipRect.bottom : 0;
+    rnfo.mod_vc = &mod_vc;
+    rnfo.mod_grad = &mod_grad;
     rnfo.typ = typ;
-    rnfo.mod_grad.clipDiff = clipRect.bottom < yBeforeClip + mOverlayHeight ? yBeforeClip + mOverlayHeight - clipRect.bottom : 0;
 #else
     // The complex "vector clip mask" I think.
     rnfo.am = pAlphaMask + spd.w * y + x;
@@ -1610,50 +2011,127 @@ void MOD_MOVEVC::clear()
     enable = false;
     size = CSize(0, 0);
     pos = CPoint(0, 0);
-//	canvas = CSize(0,0);
     spd = CSize(0, 0);
     curpos = CPoint(0, 0);
     hfull = 0;
     alphamask = NULL;
     isInverse = false;
+    maskRect.SetRectEmpty();
+    bgAlpha = 0;
+    maskData = NULL;
 }
 
-BYTE MOD_MOVEVC::GetAlphaValue(int wx, int wy)
+BYTE MOD_MOVEVC::GetAlphaValue(int wx, int wy) const
 {
-    BYTE alpham;
-    if(!enable)
+    const int maskW = maskRect.Width();
+    auto sampleCanvas = [&](int cx, int cy) -> BYTE {
+        if (cx >= maskRect.left && cx < maskRect.right && cy >= maskRect.top && cy < maskRect.bottom)
+            return maskData[(size_t)(cy - maskRect.top) * (size_t)maskW + (size_t)(cx - maskRect.left)];
+        return bgAlpha;
+    };
+
+    if (!enable)
     {
-        /* The callers count wy down from h - 1 to 0, so pixel row r of the
-         * drawn area reads mask row r + 1: upstream's clip mask sits one row
-         * off, and every clipped line looks that way, so it is kept. A line
-         * that reaches the last row of the frame then read one row past the
-         * end of the mask (a heap over-read); it takes the last row instead. */
         int rows = spd.cy;
-        if(size.cy > 0 && size.cy < rows) rows = size.cy;
+        if (size.cy > 0 && size.cy < rows) rows = size.cy;
         int row = hfull - wy;
-        if(row > rows - 1 - curpos.y) row = rows - 1 - curpos.y;
-        if(row < -curpos.y) row = -curpos.y;
-        return alphamask[wx + row * spd.cx];
+        if (row > rows - 1 - curpos.y) row = rows - 1 - curpos.y;
+        if (row < -curpos.y) row = -curpos.y;
+        return sampleCanvas(curpos.x + wx, curpos.y + row);
     }
 
     int xInCanvas = wx - pos.x + curpos.x;
     int yInCanvas = -pos.y + (hfull - wy) + curpos.y;
+    if (xInCanvas < 0 || xInCanvas >= spd.cx || yInCanvas < 0 || yInCanvas >= spd.cy)
+        return isInverse ? 0x40 : 0;
+    if ((wx - pos.x) < -curpos.x + 1 || (wx - pos.x) > spd.cx - 1
+        || (hfull - wy - pos.y) < -curpos.y + 1 || (hfull - wy - pos.y) > spd.cy - 1)
+        return 0;
+    return sampleCanvas(xInCanvas, yInCanvas);
+}
 
-    //check if the point is in canvas, in case of crash
-    if (xInCanvas < 0 || xInCanvas >= spd.cx)
-        alpham = isInverse ? 0x40 : 0; // assume content outside canvas is visible when using iclip. mask is 6 bit
-    else if (yInCanvas < 0 || yInCanvas >= spd.cy)
-        alpham = isInverse ? 0x40 : 0;
-    else
+const BYTE* MOD_MOVEVC::GetRowAlpha(int wy, int w, BYTE* scratch, BYTE& uniformVal) const
+{
+    const int maskW = maskRect.Width();
+    if (!enable)
     {
-        if ((wx - pos.x) < -curpos.x + 1) alpham = 0;
-        else if ((wx - pos.x) > spd.cx - 1) alpham = 0; //canvas.cx
-        else if ((hfull - wy - pos.y) < -curpos.y + 1) alpham = 0;
-        else if ((hfull - wy - pos.y) > spd.cy - 1) alpham = 0;
-        else alpham = alphamask[wx - pos.x - pos.y*spd.cx + ((hfull - wy)*spd.cx)];
+        int rows = spd.cy;
+        if (size.cy > 0 && size.cy < rows) rows = size.cy;
+        int row = hfull - wy;
+        if (row > rows - 1 - curpos.y) row = rows - 1 - curpos.y;
+        if (row < -curpos.y) row = -curpos.y;
+        const int cy = curpos.y + row;
+        if (cy < maskRect.top || cy >= maskRect.bottom)
+        {
+            uniformVal = bgAlpha;
+            return nullptr;
+        }
+        const int x0 = curpos.x;
+        const int x1 = curpos.x + w;
+        if (x1 <= maskRect.left || x0 >= maskRect.right)
+        {
+            uniformVal = bgAlpha;
+            return nullptr;
+        }
+        const BYTE* mRow = maskData + (size_t)(cy - maskRect.top) * (size_t)maskW;
+        if (x0 >= maskRect.left && x1 <= maskRect.right)
+            return mRow + (x0 - maskRect.left);
+
+        const int ovL = std::max(x0, (int)maskRect.left);
+        const int ovR = std::min(x1, (int)maskRect.right);
+        if (ovL > x0) memset(scratch, bgAlpha, (size_t)(ovL - x0));
+        memcpy(scratch + (ovL - x0), mRow + (ovL - maskRect.left), (size_t)(ovR - ovL));
+        if (x1 > ovR) memset(scratch + (ovR - x0), bgAlpha, (size_t)(x1 - ovR));
+        return scratch;
     }
 
-    return alpham;
+    const int yRel = hfull - wy - pos.y;
+    const int yInCanvas = yRel + curpos.y;
+    const BYTE oobVal = isInverse ? 0x40 : 0;
+    if (yInCanvas < 0 || yInCanvas >= spd.cy)
+    {
+        uniformVal = oobVal;
+        return nullptr;
+    }
+    const bool yEdgeZero = (yRel < -curpos.y + 1 || yRel > spd.cy - 1);
+    const int xBase = curpos.x - pos.x;
+    const bool inMaskY = (!yEdgeZero && yInCanvas >= maskRect.top && yInCanvas < maskRect.bottom);
+    const BYTE* mRow = inMaskY ? (maskData + (size_t)(yInCanvas - maskRect.top) * (size_t)maskW) : nullptr;
+
+    // Fast uniform check when the entire span is valid in canvas and outside maskRect
+    const int xMin = xBase;
+    const int xMax = xBase + w - 1;
+    const int relMin = -pos.x;
+    const int relMax = w - 1 - pos.x;
+    if (xMin >= 0 && xMax < spd.cx && relMin >= -curpos.x + 1 && relMax <= spd.cx - 1)
+    {
+        if (yEdgeZero)
+        {
+            uniformVal = 0;
+            return nullptr;
+        }
+        if (!inMaskY || xMax < maskRect.left || xMin >= maskRect.right)
+        {
+            uniformVal = bgAlpha;
+            return nullptr;
+        }
+        if (xMin >= maskRect.left && xMax < maskRect.right)
+            return mRow + (xMin - maskRect.left);
+    }
+
+    for (int wx = 0; wx < w; ++wx)
+    {
+        const int xInCanvas = wx + xBase;
+        if (xInCanvas < 0 || xInCanvas >= spd.cx)
+            scratch[wx] = oobVal;
+        else if (yEdgeZero || (wx - pos.x) < -curpos.x + 1 || (wx - pos.x) > spd.cx - 1)
+            scratch[wx] = 0;
+        else if (inMaskY && xInCanvas >= maskRect.left && xInCanvas < maskRect.right)
+            scratch[wx] = mRow[xInCanvas - maskRect.left];
+        else
+            scratch[wx] = bgAlpha;
+    }
+    return scratch;
 }
 #endif
 
