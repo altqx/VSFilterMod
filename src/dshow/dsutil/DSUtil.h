@@ -45,6 +45,14 @@ bool BitBltFromI420ToYUY2(int w, int h, BYTE* dst, int dstpitch,
                           bool fInterlaced = false);
 bool BitBltFromI420ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
                          const BYTE* srcy, const BYTE* srcu, const BYTE* srcv, int srcpitch);
+bool BitBltFromNV12ToYUY2(int w, int h, BYTE* dst, int dstpitch,
+                          const BYTE* srcy, const BYTE* srcuv, int srcpitch);
+bool BitBltFromNV12ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
+                         const BYTE* srcy, const BYTE* srcuv, int srcpitch);
+bool BitBltFromP010ToYUY2(int w, int h, BYTE* dst, int dstpitch,
+                          const BYTE* srcy, const BYTE* srcuv, int srcpitch);
+bool BitBltFromP010ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
+                         const BYTE* srcy, const BYTE* srcuv, int srcpitch);
 bool BitBltFromYUY2ToYUY2(int w, int h, BYTE* dst, int dstpitch, const BYTE* src, int srcpitch);
 bool BitBltFromYUY2ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp, const BYTE* src, int srcpitch);
 bool BitBltFromRGBToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,

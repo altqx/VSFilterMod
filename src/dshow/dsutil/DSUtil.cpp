@@ -676,6 +676,96 @@ bool BitBltFromI420ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
     return true;
 }
 
+bool BitBltFromNV12ToYUY2(int w, int h, BYTE* dst, int dstpitch,
+                          const BYTE* srcy, const BYTE* srcuv, int srcpitch)
+{
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+        return false;
+    if (srcpitch == 0)
+        srcpitch = w;
+
+    for (int y = 0; y < h; y++) {
+        WORD* dstw = reinterpret_cast<WORD*>(dst + static_cast<ptrdiff_t>(y) * dstpitch);
+        const BYTE* sy = srcy + static_cast<ptrdiff_t>(y) * srcpitch;
+        const BYTE* suv = srcuv + static_cast<ptrdiff_t>(y >> 1) * srcpitch;
+        for (int x = 0; x < w; x += 2) {
+            *dstw++ = static_cast<WORD>((static_cast<WORD>(suv[x]) << 8) | sy[x]);
+            *dstw++ = static_cast<WORD>((static_cast<WORD>(suv[x + 1]) << 8) | sy[x + 1]);
+        }
+    }
+    return true;
+}
+
+bool BitBltFromNV12ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
+                         const BYTE* srcy, const BYTE* srcuv, int srcpitch)
+{
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+        return false;
+    if (dbpp != 16 && dbpp != 24 && dbpp != 32)
+        return false;
+    if (srcpitch == 0)
+        srcpitch = w;
+
+    const int step = dbpp >> 3;
+    for (int y = 0; y < h; y++) {
+        const BYTE* sy = srcy + static_cast<ptrdiff_t>(y) * srcpitch;
+        const BYTE* suv = srcuv + static_cast<ptrdiff_t>(y >> 1) * srcpitch;
+        BYTE* d = dst + static_cast<ptrdiff_t>(y) * dstpitch;
+        for (int x = 0; x < w; x++, d += step) {
+            const int uvIdx = x & ~1;
+            BYTE r, g, b;
+            YuvToRgbPixel(sy[x], suv[uvIdx], suv[uvIdx + 1], r, g, b);
+            WriteRgbPixel(d, dbpp, r, g, b);
+        }
+    }
+    return true;
+}
+
+bool BitBltFromP010ToYUY2(int w, int h, BYTE* dst, int dstpitch,
+                          const BYTE* srcy, const BYTE* srcuv, int srcpitch)
+{
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+        return false;
+    if (srcpitch == 0)
+        srcpitch = w * 2;
+
+    for (int y = 0; y < h; y++) {
+        WORD* dstw = reinterpret_cast<WORD*>(dst + static_cast<ptrdiff_t>(y) * dstpitch);
+        const WORD* sy = reinterpret_cast<const WORD*>(srcy + static_cast<ptrdiff_t>(y) * srcpitch);
+        const WORD* suv = reinterpret_cast<const WORD*>(srcuv + static_cast<ptrdiff_t>(y >> 1) * srcpitch);
+        for (int x = 0; x < w; x += 2) {
+            *dstw++ = static_cast<WORD>((suv[x] & 0xFF00u) | (sy[x] >> 8));
+            *dstw++ = static_cast<WORD>((suv[x + 1] & 0xFF00u) | (sy[x + 1] >> 8));
+        }
+    }
+    return true;
+}
+
+bool BitBltFromP010ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
+                         const BYTE* srcy, const BYTE* srcuv, int srcpitch)
+{
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+        return false;
+    if (dbpp != 16 && dbpp != 24 && dbpp != 32)
+        return false;
+    if (srcpitch == 0)
+        srcpitch = w * 2;
+
+    const int step = dbpp >> 3;
+    for (int y = 0; y < h; y++) {
+        const WORD* sy = reinterpret_cast<const WORD*>(srcy + static_cast<ptrdiff_t>(y) * srcpitch);
+        const WORD* suv = reinterpret_cast<const WORD*>(srcuv + static_cast<ptrdiff_t>(y >> 1) * srcpitch);
+        BYTE* d = dst + static_cast<ptrdiff_t>(y) * dstpitch;
+        for (int x = 0; x < w; x++, d += step) {
+            const int uvIdx = x & ~1;
+            BYTE r, g, b;
+            YuvToRgbPixel(sy[x] >> 8, suv[uvIdx] >> 8, suv[uvIdx + 1] >> 8, r, g, b);
+            WriteRgbPixel(d, dbpp, r, g, b);
+        }
+    }
+    return true;
+}
+
 bool BitBltFromYUY2ToYUY2(int w, int h, BYTE* dst, int dstpitch, const BYTE* src, int srcpitch)
 {
     if (w <= 0 || h <= 0)
