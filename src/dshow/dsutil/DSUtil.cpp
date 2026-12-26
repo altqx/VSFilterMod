@@ -679,7 +679,7 @@ bool BitBltFromI420ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
 bool BitBltFromNV12ToYUY2(int w, int h, BYTE* dst, int dstpitch,
                           const BYTE* srcy, const BYTE* srcuv, int srcpitch)
 {
-    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+    if (!dst || !srcy || !srcuv || dstpitch == 0 || w <= 0 || h <= 0 || (w & 1) || (h & 1))
         return false;
     if (srcpitch == 0)
         srcpitch = w;
@@ -699,7 +699,7 @@ bool BitBltFromNV12ToYUY2(int w, int h, BYTE* dst, int dstpitch,
 bool BitBltFromNV12ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
                          const BYTE* srcy, const BYTE* srcuv, int srcpitch)
 {
-    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+    if (!dst || !srcy || !srcuv || dstpitch == 0 || w <= 0 || h <= 0 || (w & 1) || (h & 1))
         return false;
     if (dbpp != 16 && dbpp != 24 && dbpp != 32)
         return false;
@@ -724,7 +724,7 @@ bool BitBltFromNV12ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
 bool BitBltFromP010ToYUY2(int w, int h, BYTE* dst, int dstpitch,
                           const BYTE* srcy, const BYTE* srcuv, int srcpitch)
 {
-    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+    if (!dst || !srcy || !srcuv || dstpitch == 0 || w <= 0 || h <= 0 || (w & 1) || (h & 1))
         return false;
     if (srcpitch == 0)
         srcpitch = w * 2;
@@ -744,7 +744,7 @@ bool BitBltFromP010ToYUY2(int w, int h, BYTE* dst, int dstpitch,
 bool BitBltFromP010ToRGB(int w, int h, BYTE* dst, int dstpitch, int dbpp,
                          const BYTE* srcy, const BYTE* srcuv, int srcpitch)
 {
-    if (w <= 0 || h <= 0 || (w & 1) || (h & 1))
+    if (!dst || !srcy || !srcuv || dstpitch == 0 || w <= 0 || h <= 0 || (w & 1) || (h & 1))
         return false;
     if (dbpp != 16 && dbpp != 24 && dbpp != 32)
         return false;

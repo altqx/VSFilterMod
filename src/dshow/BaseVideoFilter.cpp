@@ -606,10 +606,10 @@ HRESULT CBaseVideoFilter::GetMediaType(int iPosition, CMediaType* pmt)
     bihOut.biBitCount = fmts[fmtIndex].biBitCount;
     bihOut.biCompression = fmts[fmtIndex].biCompression;
     if (bihOut.biCompression == BI_RGB || bihOut.biCompression == BI_BITFIELDS) {
-        const int rowBytes = ((((w * bihOut.biBitCount) >> 3) + 3) & ~3);
+        const int64_t rowBytes = ((((static_cast<int64_t>(w) * bihOut.biBitCount) >> 3) + 3) & ~3LL);
         bihOut.biSizeImage = static_cast<DWORD>(rowBytes * h);
     } else {
-        bihOut.biSizeImage = static_cast<DWORD>((w * h * bihOut.biBitCount) >> 3);
+        bihOut.biSizeImage = static_cast<DWORD>((static_cast<int64_t>(w) * h * bihOut.biBitCount) >> 3);
     }
     pmt->SetSampleSize(bihOut.biSizeImage);
 
