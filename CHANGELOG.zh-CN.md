@@ -2,6 +2,31 @@
 
 [English](CHANGELOG.md) | **简体中文**
 
+## 1.4.0-hikari.2
+
+在跨平台 FreeType 核心上带回 Windows DirectShow 滤镜，完成位精确的性能与内存优化，
+并修复 DirectShow 播放器的下游媒体类型协商问题。
+
+### DirectShow 滤镜（Windows）
+
+- 基于跨平台 FreeType 核心重建无 MFC 依赖的 `DirectVobSub` 与
+  `DirectVobSub (auto-loading version)` 滤镜
+  （[#6](https://github.com/altqx/VSFilterMod/pull/6)，
+  [altqx/hikari#2348](https://github.com/altqx/hikari/issues/2348)）。
+- 当下游渲染器拒绝直通时支持 `NV12`/`P010`/`P016` 向 `YUY2`、`RGB32`、`RGB24`、
+  `YV12`、`I420`、`IYUV` 的转换，同时优先保留零拷贝直通
+  （[#8](https://github.com/altqx/VSFilterMod/pull/8)）；已在 Windows 11 x64 的
+  MPC-HC 2.8.7 与 MPC-BE 1.9.3 中通过外挂 `.ass` 与内封 MKV 字幕实测验证。
+
+### 性能与内存
+
+- 引入 128 项强引用 LRU 字体缓存、单字体字形索引与 26.6 轮廓/度量缓存及单次打开复用
+  （[#7](https://github.com/altqx/VSFilterMod/pull/7)，
+  [altqx/hikari#2528](https://github.com/altqx/hikari/issues/2528)）。
+- 优化段索引（`O(N log M)`）、`CAtlMap` 摘链（`O(1)`）、紧包围盒 `CClipper` 遮罩、
+  动画字幕即时回收、SSE2 分离式模糊与 `pixmix`/`pixmix2` 内核，以及保持位精确渲染一致性的
+  确定性渲染线程池。
+
 ## 1.4.0-hikari.1
 
 HikariSub 使用的 altqx 分支：基于 cgyihai 的跨平台 1.4.0，带回旧 Windows 分支的修复、

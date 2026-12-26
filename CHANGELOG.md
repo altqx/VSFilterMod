@@ -2,6 +2,36 @@
 
 **English** | [简体中文](CHANGELOG.zh-CN.md)
 
+## 1.4.0-hikari.2
+
+Brings back the Windows DirectShow filter on the cross-platform FreeType core,
+adds a bit-exact speed and memory pass, and fixes downstream media-type
+negotiation in DirectShow players.
+
+### DirectShow filter (Windows)
+
+- Rebuilt `DirectVobSub` and `DirectVobSub (auto-loading version)` on the
+  cross-platform FreeType core with zero MFC dependencies
+  ([#6](https://github.com/altqx/VSFilterMod/pull/6),
+  [altqx/hikari#2348](https://github.com/altqx/hikari/issues/2348)).
+- Added `NV12`/`P010`/`P016` conversion to `YUY2`, `RGB32`, `RGB24`, `YV12`,
+  `I420`, and `IYUV` when downstream renderers reject pass-through while
+  preserving zero-copy pass-through first
+  ([#8](https://github.com/altqx/VSFilterMod/pull/8)); verified in MPC-HC 2.8.7
+  and MPC-BE 1.9.3 on Windows 11 x64 with both external `.ass` and embedded MKV
+  subtitles.
+
+### Speed and memory
+
+- Bounded 128-entry strong LRU font face cache, per-face glyph index and 26.6
+  outline/metrics caches, and single-open face reuse across words and paths
+  ([#7](https://github.com/altqx/VSFilterMod/pull/7),
+  [altqx/hikari#2528](https://github.com/altqx/hikari/issues/2528)).
+- `O(N log M)` segment indexing, `O(1)` map unlinking, cursor-based subtitle
+  scanning, tight-bbox `CClipper` alpha masks, immediate animated subtitle
+  reclamation, SSE2 separable blur/box-blur and `pixmix`/`pixmix2` kernels, and
+  a deterministic per-renderer worker pool with bit-exact rendering parity.
+
 ## 1.4.0-hikari.1
 
 The altqx fork for HikariSub: cgyihai's cross-platform 1.4.0 with the fixes
