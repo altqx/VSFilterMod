@@ -426,7 +426,8 @@ struct GraphHarness {
     ComPtr<CTestSubSource> subSrc;
 
     bool Build(const LoadedDll& dll, const CMediaType& videoMt,
-               const CMediaType* subMt = nullptr, std::vector<TestResource> resources = {})
+               const CMediaType* subMt = nullptr, std::vector<TestResource> resources = {},
+               const CMediaType* sinkMt = nullptr)
     {
         if (FAILED(graph.CoCreateInstance(CLSID_FilterGraph)))
             return false;
@@ -447,7 +448,7 @@ struct GraphHarness {
 
         HRESULT hr = S_OK;
         src = new CTestVideoSource(videoMt, &hr);
-        sink = new CTestVideoSink(videoMt, &hr);
+        sink = new CTestVideoSink(sinkMt ? *sinkMt : videoMt, &hr);
         if (FAILED(hr))
             return false;
 
@@ -468,7 +469,7 @@ struct GraphHarness {
 
         if (FAILED(graph->ConnectDirect(src->OutPin(), dvsVideoIn.Get(), &videoMt)))
             return false;
-        if (FAILED(graph->ConnectDirect(dvsVideoOut.Get(), sink->InPin(), &videoMt)))
+        if (FAILED(graph->ConnectDirect(dvsVideoOut.Get(), sink->InPin(), sinkMt ? nullptr : &videoMt)))
             return false;
 
         if (subSrc) {
@@ -940,6 +941,23 @@ bool TestNv12AndP010Smoke(const LoadedDll& dll, const std::wstring& casesDir)
             std::printf("FAIL: build/start NV12 graph\n");
             return false;
         }
+        // Verify GetMediaType prioritizes matching input subtype (NV12) first.
+        ComPtr<IPin> dvsOut = FindFilterPin(g.dvsFilter.Get(), PINDIR_OUTPUT, 0);
+        ComPtr<IEnumMediaTypes> em;
+        AM_MEDIA_TYPE* firstMt = nullptr;
+        if (!dvsOut || FAILED(dvsOut->EnumMediaTypes(&em)) || !em || em->Next(1, &firstMt, nullptr) != S_OK || !firstMt) {
+            std::printf("FAIL: NV12 EnumMediaTypes returned no preferred output type\n");
+            g.Stop();
+            return false;
+        }
+        const bool firstIsNv12 = (firstMt->subtype == vsfm_guid::MEDIASUBTYPE_NV12 && firstMt->lSampleSize == nv12Size);
+        DeleteMediaType(firstMt);
+        if (!firstIsNv12) {
+            std::printf("FAIL: NV12 input did not prioritize NV12 output with full lSampleSize\n");
+            g.Stop();
+            return false;
+        }
+
         g.dvs->put_FileName(const_cast<LPWSTR>(script.c_str()));
         std::vector<BYTE> frameIn(nv12Size);
         std::memset(frameIn.data(), 0x10, static_cast<size_t>(w) * h);
@@ -971,6 +989,23 @@ bool TestNv12AndP010Smoke(const LoadedDll& dll, const std::wstring& casesDir)
             std::printf("FAIL: build/start P010 graph\n");
             return false;
         }
+        // Verify GetMediaType prioritizes matching input subtype (P010) first.
+        ComPtr<IPin> dvsOut = FindFilterPin(g.dvsFilter.Get(), PINDIR_OUTPUT, 0);
+        ComPtr<IEnumMediaTypes> em;
+        AM_MEDIA_TYPE* firstMt = nullptr;
+        if (!dvsOut || FAILED(dvsOut->EnumMediaTypes(&em)) || !em || em->Next(1, &firstMt, nullptr) != S_OK || !firstMt) {
+            std::printf("FAIL: P010 EnumMediaTypes returned no preferred output type\n");
+            g.Stop();
+            return false;
+        }
+        const bool firstIsP010 = (firstMt->subtype == vsfm_guid::MEDIASUBTYPE_P010 && firstMt->lSampleSize == p010Size);
+        DeleteMediaType(firstMt);
+        if (!firstIsP010) {
+            std::printf("FAIL: P010 input did not prioritize P010 output with full lSampleSize\n");
+            g.Stop();
+            return false;
+        }
+
         g.dvs->put_FileName(const_cast<LPWSTR>(script.c_str()));
         std::vector<BYTE> frameIn(p010Size, 0);
         WORD* yPtr = reinterpret_cast<WORD*>(frameIn.data());
@@ -998,7 +1033,148 @@ bool TestNv12AndP010Smoke(const LoadedDll& dll, const std::wstring& casesDir)
         }
     }
 
-    std::printf("PASS: NV12 & P010 video format smoke\n");
+    // NV12 -> YUY2 & NV12 -> RGB32 (EVR/VMR fallback when renderer rejects NV12)
+    {
+        const size_t nv12Size = static_cast<size_t>(w) * h * 3 / 2;
+        CMediaType mtIn = MakeVideoMediaType(vsfm_guid::MEDIASUBTYPE_NV12, w, h, 12, '21VN', nv12Size);
+        std::vector<BYTE> frameIn(nv12Size);
+        std::memset(frameIn.data(), 0x10, static_cast<size_t>(w) * h);
+        std::memset(frameIn.data() + static_cast<size_t>(w) * h, 0x80, static_cast<size_t>(w) * (h / 2));
+
+        CMediaType mtYuy2 = MakeVideoMediaType(MEDIASUBTYPE_YUY2, w, h, 16, '2YUY', static_cast<size_t>(w) * h * 2);
+        GraphHarness gy;
+        if (!gy.Build(dll, mtIn, nullptr, {}, &mtYuy2) || !gy.Start()) {
+            std::printf("FAIL: build/start NV12->YUY2 graph\n");
+            return false;
+        }
+        gy.dvs->put_FileName(const_cast<LPWSTR>(script.c_str()));
+        if (FAILED(gy.src->OutPin()->DeliverFrame(frameIn.data(), nv12Size, 10000000LL, 10400000LL))) {
+            std::printf("FAIL: DeliverFrame NV12->YUY2\n");
+            gy.Stop();
+            return false;
+        }
+        const auto& outYuy2 = gy.sink->InPin()->LastFrame();
+        size_t yuy2Changed = 0;
+        for (size_t i = 0; i + 1 < outYuy2.size(); i += 2)
+            if (outYuy2[i] != 0x10 || outYuy2[i + 1] != 0x80) yuy2Changed++;
+        gy.Stop();
+        if (outYuy2.size() != static_cast<size_t>(w) * h * 2 || yuy2Changed < 1000) {
+            std::printf("FAIL: NV12->YUY2 delta too small (%zu, len=%zu)\n", yuy2Changed, outYuy2.size());
+            return false;
+        }
+
+        CMediaType mtRgb = MakeVideoMediaType(MEDIASUBTYPE_RGB32, w, h, 32, BI_RGB, static_cast<size_t>(w) * h * 4);
+        GraphHarness gr;
+        if (!gr.Build(dll, mtIn, nullptr, {}, &mtRgb) || !gr.Start()) {
+            std::printf("FAIL: build/start NV12->RGB32 graph\n");
+            return false;
+        }
+        gr.dvs->put_FileName(const_cast<LPWSTR>(script.c_str()));
+        // Put a bright top-only marker band in NV12 rows 0..3; bottom-up RGB32 must place it in the last 4 DIB rows.
+        std::vector<BYTE> markerNv12 = frameIn;
+        std::memset(markerNv12.data(), 0xEB, static_cast<size_t>(w) * 4);
+        if (FAILED(gr.src->OutPin()->DeliverFrame(markerNv12.data(), nv12Size, 10000000LL, 10400000LL))) {
+            std::printf("FAIL: DeliverFrame NV12->RGB32\n");
+            gr.Stop();
+            return false;
+        }
+        const auto& outRgb = gr.sink->InPin()->LastFrame();
+        size_t rgbChanged = 0;
+        for (size_t i = 0; i + 3 < outRgb.size(); i += 4)
+            if (outRgb[i] || outRgb[i + 1] || outRgb[i + 2]) rgbChanged++;
+        const size_t topRowOff = 0;
+        const size_t botRowOff = static_cast<size_t>(h - 1) * w * 4;
+        const bool botBright = outRgb.size() == static_cast<size_t>(w) * h * 4
+            && outRgb[botRowOff] > 200 && outRgb[botRowOff + 1] > 200 && outRgb[botRowOff + 2] > 200;
+        const bool topDark = outRgb.size() == static_cast<size_t>(w) * h * 4
+            && outRgb[topRowOff] < 30 && outRgb[topRowOff + 1] < 30 && outRgb[topRowOff + 2] < 30;
+        gr.Stop();
+        if (outRgb.size() != static_cast<size_t>(w) * h * 4 || rgbChanged < 1000 || !botBright || !topDark) {
+            std::printf("FAIL: NV12->RGB32 check failed (delta=%zu, len=%zu, botBright=%d, topDark=%d)\n",
+                        rgbChanged, outRgb.size(), botBright ? 1 : 0, topDark ? 1 : 0);
+            return false;
+        }
+
+        // Also cover NV12 -> YV12 planar deinterleaving.
+        CMediaType mtYv12 = MakeVideoMediaType(MEDIASUBTYPE_YV12, w, h, 12, '21VY', nv12Size);
+        GraphHarness gv;
+        if (!gv.Build(dll, mtIn, nullptr, {}, &mtYv12) || !gv.Start()) {
+            std::printf("FAIL: build/start NV12->YV12 graph\n");
+            return false;
+        }
+        gv.dvs->put_FileName(const_cast<LPWSTR>(script.c_str()));
+        if (FAILED(gv.src->OutPin()->DeliverFrame(frameIn.data(), nv12Size, 10000000LL, 10400000LL))) {
+            std::printf("FAIL: DeliverFrame NV12->YV12\n");
+            gv.Stop();
+            return false;
+        }
+        const auto& outYv12 = gv.sink->InPin()->LastFrame();
+        size_t yv12Changed = 0;
+        for (size_t i = 0; i < static_cast<size_t>(w) * h && i < outYv12.size(); i++)
+            if (outYv12[i] != 0x10) yv12Changed++;
+        gv.Stop();
+        if (outYv12.size() != nv12Size || yv12Changed < 1000) {
+            std::printf("FAIL: NV12->YV12 delta too small (%zu, len=%zu)\n", yv12Changed, outYv12.size());
+            return false;
+        }
+    }
+
+    // P010 -> YUY2 & P010 -> RGB32 fallback
+    {
+        const size_t p010Size = static_cast<size_t>(w) * h * 3;
+        CMediaType mtIn = MakeVideoMediaType(vsfm_guid::MEDIASUBTYPE_P010, w, h, 24, '010P', p010Size);
+        std::vector<BYTE> frameIn(p010Size, 0);
+        WORD* yPtr = reinterpret_cast<WORD*>(frameIn.data());
+        for (int i = 0; i < w * h; i++) yPtr[i] = 0x1000;
+        WORD* uvPtr = reinterpret_cast<WORD*>(frameIn.data() + static_cast<size_t>(w) * h * 2);
+        for (int i = 0; i < w * (h / 2); i++) uvPtr[i] = 0x8000;
+
+        CMediaType mtYuy2 = MakeVideoMediaType(MEDIASUBTYPE_YUY2, w, h, 16, '2YUY', static_cast<size_t>(w) * h * 2);
+        GraphHarness gy;
+        if (!gy.Build(dll, mtIn, nullptr, {}, &mtYuy2) || !gy.Start()) {
+            std::printf("FAIL: build/start P010->YUY2 graph\n");
+            return false;
+        }
+        gy.dvs->put_FileName(const_cast<LPWSTR>(script.c_str()));
+        if (FAILED(gy.src->OutPin()->DeliverFrame(frameIn.data(), p010Size, 10000000LL, 10400000LL))) {
+            std::printf("FAIL: DeliverFrame P010->YUY2\n");
+            gy.Stop();
+            return false;
+        }
+        const auto& outYuy2 = gy.sink->InPin()->LastFrame();
+        size_t yuy2Changed = 0;
+        for (size_t i = 0; i + 1 < outYuy2.size(); i += 2)
+            if (outYuy2[i] != 0x10 || outYuy2[i + 1] != 0x80) yuy2Changed++;
+        gy.Stop();
+        if (outYuy2.size() != static_cast<size_t>(w) * h * 2 || yuy2Changed < 1000) {
+            std::printf("FAIL: P010->YUY2 delta too small (%zu, len=%zu)\n", yuy2Changed, outYuy2.size());
+            return false;
+        }
+
+        CMediaType mtRgb = MakeVideoMediaType(MEDIASUBTYPE_RGB32, w, h, 32, BI_RGB, static_cast<size_t>(w) * h * 4);
+        GraphHarness gr;
+        if (!gr.Build(dll, mtIn, nullptr, {}, &mtRgb) || !gr.Start()) {
+            std::printf("FAIL: build/start P010->RGB32 graph\n");
+            return false;
+        }
+        gr.dvs->put_FileName(const_cast<LPWSTR>(script.c_str()));
+        if (FAILED(gr.src->OutPin()->DeliverFrame(frameIn.data(), p010Size, 10000000LL, 10400000LL))) {
+            std::printf("FAIL: DeliverFrame P010->RGB32\n");
+            gr.Stop();
+            return false;
+        }
+        const auto& outRgb = gr.sink->InPin()->LastFrame();
+        size_t rgbChanged = 0;
+        for (size_t i = 0; i + 3 < outRgb.size(); i += 4)
+            if (outRgb[i] || outRgb[i + 1] || outRgb[i + 2]) rgbChanged++;
+        gr.Stop();
+        if (outRgb.size() != static_cast<size_t>(w) * h * 4 || rgbChanged < 1000) {
+            std::printf("FAIL: P010->RGB32 delta too small (%zu, len=%zu)\n", rgbChanged, outRgb.size());
+            return false;
+        }
+    }
+
+    std::printf("PASS: NV12 & P010 video format smoke (pass-through + YUY2/RGB32 conversion)\n");
     return true;
 }
 

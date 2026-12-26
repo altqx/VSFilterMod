@@ -295,21 +295,114 @@ HRESULT CBaseVideoFilter::CopyBuffer(BYTE* pOut, BYTE** ppIn, int w, int h, int 
                     std::memset(pOut, 0, static_cast<size_t>(std::abs(pitchOut)));
             }
         }
-    } else if (subtype == vsfm_guid::MEDIASUBTYPE_NV12
-               || subtype == vsfm_guid::MEDIASUBTYPE_P010
-               || subtype == vsfm_guid::MEDIASUBTYPE_P016) {
-        const int packsize = (subtype == vsfm_guid::MEDIASUBTYPE_NV12) ? 1 : 2;
-        const int pitchOutPlane = bihOut.biWidth * packsize;
-        const int rowBytes = w * packsize;
-        const int h2 = h / 2;
+    } else if (subtype == vsfm_guid::MEDIASUBTYPE_NV12) {
+        if (w <= 0 || h <= 0 || (w & 1) || (h & 1) || bihOut.biWidth < w)
+            return VFW_E_TYPE_NOT_ACCEPTED;
         const BYTE* pInY = ppIn[0];
         const BYTE* pInUV = ppIn[1];
-        BYTE* pOutY = pOut;
-        BYTE* pOutUV = pOut + pitchOutPlane * h;
-        for (int y = 0; y < h; ++y, pInY += pitchIn, pOutY += pitchOutPlane)
-            std::memcpy(pOutY, pInY, static_cast<size_t>(rowBytes));
-        for (int y = 0; y < h2; ++y, pInUV += pitchIn, pOutUV += pitchOutPlane)
-            std::memcpy(pOutUV, pInUV, static_cast<size_t>(rowBytes));
+        if (bihOut.biCompression == '21VN') {
+            const int pitchOutPlane = bihOut.biWidth;
+            const int h2 = h / 2;
+            BYTE* pOutY = pOut;
+            BYTE* pOutUV = pOut + static_cast<ptrdiff_t>(pitchOutPlane) * h;
+            for (int y = 0; y < h; ++y, pInY += pitchIn, pOutY += pitchOutPlane)
+                std::memcpy(pOutY, pInY, static_cast<size_t>(w));
+            for (int y = 0; y < h2; ++y, pInUV += pitchIn, pOutUV += pitchOutPlane)
+                std::memcpy(pOutUV, pInUV, static_cast<size_t>(w));
+        } else if (bihOut.biCompression == '2YUY') {
+            if (!BitBltFromNV12ToYUY2(w, h, pOut, bihOut.biWidth * 2, pInY, pInUV, pitchIn))
+                return VFW_E_TYPE_NOT_ACCEPTED;
+        } else if (bihOut.biCompression == '024I' || bihOut.biCompression == 'VUYI' || bihOut.biCompression == '21VY') {
+            const int pitchOutY = bihOut.biWidth;
+            const int pitchOutUV = pitchOutY / 2;
+            const int h2 = h / 2;
+            const int w2 = w / 2;
+            BYTE* pOutY = pOut;
+            BYTE* pOutU = pOut + static_cast<ptrdiff_t>(pitchOutY) * h;
+            BYTE* pOutV = pOutU + static_cast<ptrdiff_t>(pitchOutUV) * h2;
+            if (bihOut.biCompression == '21VY')
+                std::swap(pOutU, pOutV);
+            for (int y = 0; y < h; ++y, pInY += pitchIn, pOutY += pitchOutY)
+                std::memcpy(pOutY, pInY, static_cast<size_t>(w));
+            for (int y = 0; y < h2; ++y, pInUV += pitchIn, pOutU += pitchOutUV, pOutV += pitchOutUV) {
+                for (int x = 0; x < w2; ++x) {
+                    pOutU[x] = pInUV[x * 2];
+                    pOutV[x] = pInUV[x * 2 + 1];
+                }
+            }
+        } else if (bihOut.biCompression == BI_RGB || bihOut.biCompression == BI_BITFIELDS) {
+            if (!BitBltFromNV12ToRGB(w, h, pOut, pitchOut, bihOut.biBitCount, pInY, pInUV, pitchIn)) {
+                for (int y = 0; y < h; y++, pOut += pitchOut)
+                    std::memset(pOut, 0, static_cast<size_t>(std::abs(pitchOut)));
+            }
+        } else {
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        }
+    } else if (subtype == vsfm_guid::MEDIASUBTYPE_P010
+               || subtype == vsfm_guid::MEDIASUBTYPE_P016) {
+        if (w <= 0 || h <= 0 || (w & 1) || (h & 1) || bihOut.biWidth < w)
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        const BYTE* pInY = ppIn[0];
+        const BYTE* pInUV = ppIn[1];
+        if ((subtype == vsfm_guid::MEDIASUBTYPE_P010 && bihOut.biCompression == '010P')
+            || (subtype == vsfm_guid::MEDIASUBTYPE_P016 && bihOut.biCompression == '610P')) {
+            const int pitchOutPlane = bihOut.biWidth * 2;
+            const int rowBytes = w * 2;
+            const int h2 = h / 2;
+            BYTE* pOutY = pOut;
+            BYTE* pOutUV = pOut + static_cast<ptrdiff_t>(pitchOutPlane) * h;
+            for (int y = 0; y < h; ++y, pInY += pitchIn, pOutY += pitchOutPlane)
+                std::memcpy(pOutY, pInY, static_cast<size_t>(rowBytes));
+            for (int y = 0; y < h2; ++y, pInUV += pitchIn, pOutUV += pitchOutPlane)
+                std::memcpy(pOutUV, pInUV, static_cast<size_t>(rowBytes));
+        } else if (bihOut.biCompression == '21VN') {
+            const int pitchOutPlane = bihOut.biWidth;
+            const int h2 = h / 2;
+            BYTE* pOutY = pOut;
+            BYTE* pOutUV = pOut + static_cast<ptrdiff_t>(pitchOutPlane) * h;
+            for (int y = 0; y < h; ++y, pInY += pitchIn, pOutY += pitchOutPlane) {
+                const WORD* sy = reinterpret_cast<const WORD*>(pInY);
+                for (int x = 0; x < w; ++x)
+                    pOutY[x] = static_cast<BYTE>(sy[x] >> 8);
+            }
+            for (int y = 0; y < h2; ++y, pInUV += pitchIn, pOutUV += pitchOutPlane) {
+                const WORD* suv = reinterpret_cast<const WORD*>(pInUV);
+                for (int x = 0; x < w; ++x)
+                    pOutUV[x] = static_cast<BYTE>(suv[x] >> 8);
+            }
+        } else if (bihOut.biCompression == '2YUY') {
+            if (!BitBltFromP010ToYUY2(w, h, pOut, bihOut.biWidth * 2, pInY, pInUV, pitchIn))
+                return VFW_E_TYPE_NOT_ACCEPTED;
+        } else if (bihOut.biCompression == '024I' || bihOut.biCompression == 'VUYI' || bihOut.biCompression == '21VY') {
+            const int pitchOutY = bihOut.biWidth;
+            const int pitchOutUV = pitchOutY / 2;
+            const int h2 = h / 2;
+            const int w2 = w / 2;
+            BYTE* pOutY = pOut;
+            BYTE* pOutU = pOut + static_cast<ptrdiff_t>(pitchOutY) * h;
+            BYTE* pOutV = pOutU + static_cast<ptrdiff_t>(pitchOutUV) * h2;
+            if (bihOut.biCompression == '21VY')
+                std::swap(pOutU, pOutV);
+            for (int y = 0; y < h; ++y, pInY += pitchIn, pOutY += pitchOutY) {
+                const WORD* sy = reinterpret_cast<const WORD*>(pInY);
+                for (int x = 0; x < w; ++x)
+                    pOutY[x] = static_cast<BYTE>(sy[x] >> 8);
+            }
+            for (int y = 0; y < h2; ++y, pInUV += pitchIn, pOutU += pitchOutUV, pOutV += pitchOutUV) {
+                const WORD* suv = reinterpret_cast<const WORD*>(pInUV);
+                for (int x = 0; x < w2; ++x) {
+                    pOutU[x] = static_cast<BYTE>(suv[x * 2] >> 8);
+                    pOutV[x] = static_cast<BYTE>(suv[x * 2 + 1] >> 8);
+                }
+            }
+        } else if (bihOut.biCompression == BI_RGB || bihOut.biCompression == BI_BITFIELDS) {
+            if (!BitBltFromP010ToRGB(w, h, pOut, pitchOut, bihOut.biBitCount, pInY, pInUV, pitchIn)) {
+                for (int y = 0; y < h; y++, pOut += pitchOut)
+                    std::memset(pOut, 0, static_cast<size_t>(std::abs(pitchOut)));
+            }
+        } else {
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        }
     } else {
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
@@ -359,10 +452,29 @@ HRESULT CBaseVideoFilter::CheckTransform(const CMediaType* mtIn, const CMediaTyp
             && mtOut->subtype != MEDIASUBTYPE_RGB24
             && mtOut->subtype != MEDIASUBTYPE_RGB565)
             return VFW_E_TYPE_NOT_ACCEPTED;
-    } else if (mtIn->subtype == vsfm_guid::MEDIASUBTYPE_NV12
-               || mtIn->subtype == vsfm_guid::MEDIASUBTYPE_P010
+    } else if (mtIn->subtype == vsfm_guid::MEDIASUBTYPE_NV12) {
+        if (mtOut->subtype != vsfm_guid::MEDIASUBTYPE_NV12
+            && mtOut->subtype != MEDIASUBTYPE_YV12
+            && mtOut->subtype != vsfm_guid::MEDIASUBTYPE_I420
+            && mtOut->subtype != MEDIASUBTYPE_IYUV
+            && mtOut->subtype != MEDIASUBTYPE_YUY2
+            && mtOut->subtype != MEDIASUBTYPE_ARGB32
+            && mtOut->subtype != MEDIASUBTYPE_RGB32
+            && mtOut->subtype != MEDIASUBTYPE_RGB24
+            && mtOut->subtype != MEDIASUBTYPE_RGB565)
+            return VFW_E_TYPE_NOT_ACCEPTED;
+    } else if (mtIn->subtype == vsfm_guid::MEDIASUBTYPE_P010
                || mtIn->subtype == vsfm_guid::MEDIASUBTYPE_P016) {
-        if (mtOut->subtype != mtIn->subtype)
+        if (mtOut->subtype != mtIn->subtype
+            && mtOut->subtype != vsfm_guid::MEDIASUBTYPE_NV12
+            && mtOut->subtype != MEDIASUBTYPE_YV12
+            && mtOut->subtype != vsfm_guid::MEDIASUBTYPE_I420
+            && mtOut->subtype != MEDIASUBTYPE_IYUV
+            && mtOut->subtype != MEDIASUBTYPE_YUY2
+            && mtOut->subtype != MEDIASUBTYPE_ARGB32
+            && mtOut->subtype != MEDIASUBTYPE_RGB32
+            && mtOut->subtype != MEDIASUBTYPE_RGB24
+            && mtOut->subtype != MEDIASUBTYPE_RGB565)
             return VFW_E_TYPE_NOT_ACCEPTED;
     } else if (mtIn->subtype == MEDIASUBTYPE_YUY2) {
         if (mtOut->subtype != MEDIASUBTYPE_YUY2
@@ -463,8 +575,24 @@ HRESULT CBaseVideoFilter::GetMediaType(int iPosition, CMediaType* pmt)
     if (iPosition >= 2 * nFormatCount)
         return VFW_S_NO_MORE_ITEMS;
 
+    CMediaType& mtIn = m_pInput->CurrentMediaType();
+    int fmtIndex = iPosition / 2;
+    int preferredIdx = -1;
+    for (int i = 0; i < nFormatCount; ++i) {
+        if (*fmts[i].subtype == mtIn.subtype) {
+            preferredIdx = i;
+            break;
+        }
+    }
+    if (preferredIdx > 0) {
+        if (fmtIndex == 0)
+            fmtIndex = preferredIdx;
+        else if (fmtIndex <= preferredIdx)
+            fmtIndex -= 1;
+    }
+
     pmt->majortype = MEDIATYPE_Video;
-    pmt->subtype = *fmts[iPosition / 2].subtype;
+    pmt->subtype = *fmts[fmtIndex].subtype;
 
     int w = m_win, h = m_hin, arx = m_arxin, ary = m_aryin;
     int realWidth = -1, realHeight = -1;
@@ -474,15 +602,16 @@ HRESULT CBaseVideoFilter::GetMediaType(int iPosition, CMediaType* pmt)
     bihOut.biSize = sizeof(bihOut);
     bihOut.biWidth = w;
     bihOut.biHeight = h;
-    bihOut.biPlanes = fmts[iPosition / 2].biPlanes;
-    bihOut.biBitCount = fmts[iPosition / 2].biBitCount;
-    bihOut.biCompression = fmts[iPosition / 2].biCompression;
+    bihOut.biPlanes = fmts[fmtIndex].biPlanes;
+    bihOut.biBitCount = fmts[fmtIndex].biBitCount;
+    bihOut.biCompression = fmts[fmtIndex].biCompression;
     if (bihOut.biCompression == BI_RGB || bihOut.biCompression == BI_BITFIELDS) {
-        const int rowBytes = ((((w * bihOut.biBitCount) >> 3) + 3) & ~3);
+        const int64_t rowBytes = ((((static_cast<int64_t>(w) * bihOut.biBitCount) >> 3) + 3) & ~3LL);
         bihOut.biSizeImage = static_cast<DWORD>(rowBytes * h);
     } else {
-        bihOut.biSizeImage = static_cast<DWORD>((w * h * bihOut.biBitCount) >> 3);
+        bihOut.biSizeImage = static_cast<DWORD>((static_cast<int64_t>(w) * h * bihOut.biBitCount) >> 3);
     }
+    pmt->SetSampleSize(bihOut.biSizeImage);
 
     if (iPosition & 1) {
         pmt->formattype = FORMAT_VideoInfo;
@@ -502,7 +631,6 @@ HRESULT CBaseVideoFilter::GetMediaType(int iPosition, CMediaType* pmt)
             vih->dwInterlaceFlags = AMINTERLACE_IsInterlaced | AMINTERLACE_DisplayModeBobOrWeave;
     }
 
-    CMediaType& mtIn = m_pInput->CurrentMediaType();
     auto* vihOut = reinterpret_cast<VIDEOINFOHEADER*>(pmt->Format());
     const auto* vihIn = reinterpret_cast<const VIDEOINFOHEADER*>(mtIn.Format());
     if (vihOut && vihIn) {
