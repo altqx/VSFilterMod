@@ -2,6 +2,15 @@
 
 **English** | [简体中文](CHANGELOG.zh-CN.md)
 
+## 1.4.0-hikari.3
+
+### Linux ABI compatibility
+
+- Replaced `std::condition_variable` in `CRenderedTextSubtitle::RenderPool`
+  with POSIX `pthread_mutex_t`/`pthread_cond_t` on non-Windows targets so Linux
+  `vsfiltermod.so` no longer requires `GLIBCXX_3.4.30` and remains compatible
+  with `GLIBCXX_3.4.29` (AlmaLinux 9 / RHEL 9 floor).
+
 ## 1.4.0-hikari.2
 
 Brings back the Windows DirectShow filter on the cross-platform FreeType core,

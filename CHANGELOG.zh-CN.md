@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | **简体中文**
 
+## 1.4.0-hikari.3
+
+### Linux ABI 兼容性
+
+- 在非 Windows 平台的 `CRenderedTextSubtitle::RenderPool` 中使用 POSIX
+  `pthread_mutex_t`/`pthread_cond_t` 替代 `std::condition_variable`，使 Linux
+  `vsfiltermod.so` 不再依赖 `GLIBCXX_3.4.30`，保持兼容 `GLIBCXX_3.4.29`（AlmaLinux 9 / RHEL 9 基线）。
+
 ## 1.4.0-hikari.2
 
 在跨平台 FreeType 核心上带回 Windows DirectShow 滤镜，完成位精确的性能与内存优化，

@@ -23,11 +23,15 @@
 #include "../compat/det_float.h"
 #include <atomic>
 #include <cmath>
+#ifdef _WIN32
 #include <condition_variable>
+#include <mutex>
+#else
+#include <pthread.h>
+#endif
 #include <exception>
 #include <functional>
 #include <math.h>
-#include <mutex>
 #include <thread>
 #include <time.h>
 #include <vector>
@@ -1603,9 +1607,49 @@ CRect CScreenLayoutAllocator::AllocRect(CSubtitle* s, int segment, int entry, in
 
 struct CRenderedTextSubtitle::RenderPool
 {
-    std::mutex mtx;
-    std::condition_variable cvStart;
-    std::condition_variable cvDone;
+#ifdef _WIN32
+    using Mutex = std::mutex;
+    using Lock = std::unique_lock<std::mutex>;
+    struct CondVar {
+        std::condition_variable cv;
+        template <class Pred>
+        void Wait(Lock& lk, Pred&& pred) { cv.wait(lk, std::forward<Pred>(pred)); }
+        void NotifyOne() noexcept { cv.notify_one(); }
+        void NotifyAll() noexcept { cv.notify_all(); }
+    };
+#else
+    struct Mutex {
+        pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        Mutex() = default;
+        ~Mutex() { pthread_mutex_destroy(&m); }
+        Mutex(const Mutex&) = delete;
+        Mutex& operator=(const Mutex&) = delete;
+    };
+    struct Lock {
+        Mutex& mtx;
+        explicit Lock(Mutex& m) noexcept : mtx(m) { pthread_mutex_lock(&mtx.m); }
+        ~Lock() { pthread_mutex_unlock(&mtx.m); }
+        Lock(const Lock&) = delete;
+        Lock& operator=(const Lock&) = delete;
+    };
+    struct CondVar {
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        CondVar() = default;
+        ~CondVar() { pthread_cond_destroy(&cv); }
+        CondVar(const CondVar&) = delete;
+        CondVar& operator=(const CondVar&) = delete;
+        template <class Pred>
+        void Wait(Lock& lk, Pred&& pred) {
+            while (!pred()) pthread_cond_wait(&cv, &lk.mtx.m);
+        }
+        void NotifyOne() noexcept { pthread_cond_signal(&cv); }
+        void NotifyAll() noexcept { pthread_cond_broadcast(&cv); }
+    };
+#endif
+
+    Mutex mtx;
+    CondVar cvStart;
+    CondVar cvDone;
     std::vector<std::thread> workers;
     const std::function<void()>* fn = nullptr;
     std::exception_ptr firstExc;
@@ -1616,11 +1660,11 @@ struct CRenderedTextSubtitle::RenderPool
     void Shutdown() noexcept
     {
         {
-            std::lock_guard<std::mutex> lk(mtx);
+            Lock lk(mtx);
             stop = true;
             ++gen;
         }
-        cvStart.notify_all();
+        cvStart.NotifyAll();
         for (auto& t : workers)
             if (t.joinable()) t.join();
         workers.clear();
@@ -1637,8 +1681,8 @@ struct CRenderedTextSubtitle::RenderPool
                     for (;;) {
                         const std::function<void()>* task = nullptr;
                         {
-                            std::unique_lock<std::mutex> lk(mtx);
-                            cvStart.wait(lk, [&] { return gen != seen; });
+                            Lock lk(mtx);
+                            cvStart.Wait(lk, [&] { return gen != seen; });
                             if (stop) return;
                             seen = gen;
                             task = fn;
@@ -1650,9 +1694,9 @@ struct CRenderedTextSubtitle::RenderPool
                             workerExc = std::current_exception();
                         }
                         {
-                            std::lock_guard<std::mutex> lk(mtx);
+                            Lock lk(mtx);
                             if (workerExc && !firstExc) firstExc = workerExc;
-                            if (--pending == 0) cvDone.notify_one();
+                            if (--pending == 0) cvDone.NotifyOne();
                         }
                     }
                 });
@@ -1675,13 +1719,13 @@ struct CRenderedTextSubtitle::RenderPool
             return;
         }
         {
-            std::lock_guard<std::mutex> lk(mtx);
+            Lock lk(mtx);
             fn = &work;
             firstExc = nullptr;
             pending = workers.size();
             ++gen;
         }
-        cvStart.notify_all();
+        cvStart.NotifyAll();
 
         std::exception_ptr callerExc;
         try {
@@ -1692,8 +1736,8 @@ struct CRenderedTextSubtitle::RenderPool
 
         std::exception_ptr workerExc;
         {
-            std::unique_lock<std::mutex> lk(mtx);
-            cvDone.wait(lk, [&] { return pending == 0; });
+            Lock lk(mtx);
+            cvDone.Wait(lk, [&] { return pending == 0; });
             fn = nullptr;
             workerExc = firstExc;
             firstExc = nullptr;
