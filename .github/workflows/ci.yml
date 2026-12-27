@@ -260,7 +260,12 @@ jobs:
               echo "::error::$f needs a library outside the allowed set"
               exit 1
             fi
-            echo "highest glibc symbol version: $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
+            highest=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
+            echo "highest glibc symbol version: $highest"
+            if [ -n "$highest" ] && [ "$(printf '%s\n%s\n' GLIBC_2.34 "$highest" | sort -V | tail -1)" != "GLIBC_2.34" ]; then
+              echo "::error::$f requires $highest, above the GLIBC_2.34 floor"
+              exit 1
+            fi
           done
           if nm -D --defined-only "${{ matrix.plugin }}" | grep -E ' (FT_|png_|hb_)'; then
             echo "::error::the plugin exports FreeType, libpng or HarfBuzz symbols"
