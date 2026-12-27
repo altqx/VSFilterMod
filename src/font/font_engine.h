@@ -126,6 +126,8 @@ private:
      * one character in `str` resolved to a fallback face. */
     bool PrepareFallbacks(const wchar_t* str, int len) const;
     GlyphSource Resolve(uint32_t cp) const;
+    /* Resolve for every character of `str`. */
+    std::vector<GlyphSource> Sources(const wchar_t* str, int len) const;
     /* Whether any character of `str` is drawn from a fallback face. */
     bool RunUsesFallback(const wchar_t* str, int len) const;
 

@@ -24,6 +24,12 @@
 #include FT_SFNT_NAMES_H
 #include FT_MULTIPLE_MASTERS_H
 
+#ifdef VSFM_HARFBUZZ
+#include <hb.h>
+#include <hb-ft.h>
+#include <hb-ot.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -431,12 +437,31 @@ public:
     int emSize = 0;
     bool cellIsEm = false;      // OS/2 usWinAscent + usWinDescent == unitsPerEm
 
+#ifdef VSFM_HARFBUZZ
+    /* The face at this size as HarfBuzz reads it, made for the first run that
+     * needs it (see "Scripts a shaper lays out"). Guarded by the FreeType
+     * lock. */
+    mutable hb_font_t* shaper = nullptr;
+
+    hb_font_t* Shaper() const
+    {
+        if (!shaper) {
+            shaper = hb_ft_font_create_referenced(face);
+            hb_ft_font_set_load_flags(shaper, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING);
+        }
+        return shaper;
+    }
+#endif
+
     FontFaceImpl() : lib(Library::Shared()) { asciiGlyph.fill(kUncachedGlyph); }
 
     ~FontFaceImpl()
     {
         if (face && lib) {
             std::lock_guard<std::mutex> g(lib->lock);
+#ifdef VSFM_HARFBUZZ
+            hb_font_destroy(shaper);
+#endif
             FT_Done_Face(face);
         }
     }
@@ -894,6 +919,230 @@ RotatedGlyph MeasureRotated(const FontFaceImpl* impl, const CachedGlyph& cg, dou
 } // namespace
 
 // ---------------------------------------------------------------------------
+// Scripts a shaper lays out
+// ---------------------------------------------------------------------------
+//
+// GDI hands a run that holds Thai, Arabic, Devanagari and the like to
+// Uniscribe, which reads in the font's own tables (GSUB, GPOS) which form a
+// letter takes and where its marks stand. One glyph per character, each on its
+// own advance, is not enough there: the tone mark of the Thai word for "at"
+// falls into the vowel above the letter and is gone, and SARA AM comes apart.
+// HarfBuzz reads the same tables; an older Thai font without them gets the
+// forms in the private use area that Uniscribe takes too.
+//
+//  * The run is split by face (see "Glyph fallback") and by script. Digits,
+//    punctuation and marks go with the script before them. Letters of a script
+//    that needs no shaper keep one glyph each, only kerned, as measured for
+//    runs with fallback glyphs. The others are kerned only by pairs that the
+//    font's GPOS has for their own script: Uniscribe takes neither those of
+//    "latn", which HarfBuzz falls back to, nor the old 'kern' table's
+//    (compared with upstream in a hundred Thai fonts).
+//  * Arabic and Hebrew run from the right: the pieces are put in the order of
+//    UAX #9 for a paragraph from the left, which is what TextOut takes.
+//  * A single character is not shaped: \fsp draws one at a time, in GDI too,
+//    and a mark alone stands where the font has it.
+//  * Under \frs every glyph steps by its plain advance (compare
+//    RunKeepsAdvances) and turns about its own pivot.
+
+namespace {
+
+/* One glyph of a shaped run: whole pixels, y up from the baseline. */
+struct PlacedGlyph
+{
+    const FontFaceImpl* impl;
+    FT_UInt glyph;
+    int advance;
+    int x, y;
+};
+
+bool NeedsShaper(uint32_t cp)
+{
+    if (cp < 0x0300) return false;
+    static const uint32_t kRanges[][2] = {
+        { 0x0300, 0x036F },   // combining marks
+        { 0x0590, 0x109F },   // Hebrew, Arabic, Syriac, the scripts of India, Thai, Lao, Tibetan, Myanmar
+        { 0x1700, 0x18AF },   // the Philippines, Khmer, Mongolian
+        { 0x1900, 0x1CFF },   // Limbu to Vedic
+        { 0x1DC0, 0x1DFF },   // combining marks
+        { 0xA800, 0xAAFF },   // Syloti Nagri to Meetei Mayek
+        { 0xABC0, 0xABFF },
+        { 0xFB1D, 0xFDFF },   // Hebrew and Arabic presentation forms
+        { 0xFE70, 0xFEFE },
+        { 0x10A00, 0x10A5F }, { 0x11000, 0x11FFF }, { 0x1E900, 0x1E95F },
+    };
+    for (const auto& r : kRanges)
+        if (cp >= r[0] && cp <= r[1]) return true;
+    return false;
+}
+
+bool RunNeedsShaper(const wchar_t* str, int len)
+{
+#ifdef VSFM_HARFBUZZ
+    bool needs = false;
+    int i = 0, characters = 0;
+    while (i < len) {
+        needs = NeedsShaper(NextCodePoint(str, len, i)) || needs;
+        ++characters;
+    }
+    return needs && characters > 1;
+#else
+    (void)str; (void)len;
+    return false;
+#endif
+}
+
+#ifdef VSFM_HARFBUZZ
+/* Whether the font's GPOS table has the script itself. */
+bool KernsScript(hb_face_t* face, hb_script_t script)
+{
+    hb_tag_t tags[HB_OT_MAX_TAGS_PER_SCRIPT];
+    unsigned count = HB_OT_MAX_TAGS_PER_SCRIPT, languages = 0, index = 0;
+    hb_ot_tags_from_script_and_language(script, HB_LANGUAGE_INVALID, &count, tags, &languages, nullptr);
+    return hb_ot_layout_table_select_script(face, HB_OT_TAG_GPOS, count, tags, &index, nullptr);
+}
+
+/* The embedding level of every character: UAX #9 for one paragraph that runs
+ * from the left, without explicit marks and brackets. Even: from the left. */
+std::vector<unsigned char> Levels(const std::vector<uint32_t>& text, hb_unicode_funcs_t* unicode)
+{
+    enum Type : unsigned char { L, R, Arabic, Digit, ArabicDigit, Plus, Comma, Percent, Neutral };
+    const size_t n = text.size();
+    std::vector<unsigned char> type(n);
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t cp = text[i];
+        const hb_script_t script = hb_unicode_script(unicode, cp);
+        const hb_unicode_general_category_t kind = hb_unicode_general_category(unicode, cp);
+        if (kind == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK
+            || kind == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK) type[i] = i ? type[i - 1] : (unsigned char)L;
+        else if ((cp >= '0' && cp <= '9') || (cp >= 0x06F0 && cp <= 0x06F9)) type[i] = Digit;
+        else if ((cp >= 0x0660 && cp <= 0x0669) || cp == 0x066B || cp == 0x066C) type[i] = ArabicDigit;
+        else if (cp == '+' || cp == '-') type[i] = Plus;
+        else if (cp == ',' || cp == '.' || cp == '/' || cp == ':' || cp == 0x00A0) type[i] = Comma;
+        else if (cp == '#' || cp == '%' || cp == 0x00B0 || kind == HB_UNICODE_GENERAL_CATEGORY_CURRENCY_SYMBOL) type[i] = Percent;
+        else if (hb_script_get_horizontal_direction(script) == HB_DIRECTION_RTL)
+            type[i] = script == HB_SCRIPT_ARABIC || script == HB_SCRIPT_SYRIAC || script == HB_SCRIPT_THAANA ? Arabic : R;
+        else if (kind >= HB_UNICODE_GENERAL_CATEGORY_LOWERCASE_LETTER && kind <= HB_UNICODE_GENERAL_CATEGORY_LETTER_NUMBER) type[i] = L;
+        else if (kind == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK) type[i] = L;
+        else type[i] = Neutral;
+        any = any || type[i] == R || type[i] == Arabic || type[i] == ArabicDigit;
+    }
+    std::vector<unsigned char> level(n, 0);
+    if (!any) return level;
+
+    unsigned char strong = L;
+    for (size_t i = 0; i < n; ++i) {   // W2, W3
+        if (type[i] == L || type[i] == R || type[i] == Arabic) strong = type[i];
+        else if (type[i] == Digit && strong == Arabic) type[i] = ArabicDigit;
+    }
+    for (size_t i = 1; i + 1 < n; ++i) // W4
+        if (type[i - 1] == type[i + 1] && ((type[i - 1] == Digit && (type[i] == Plus || type[i] == Comma))
+                                           || (type[i - 1] == ArabicDigit && type[i] == Comma)))
+            type[i] = type[i - 1];
+    for (size_t i = 0; i < n; ) {      // W5, W6
+        size_t end = i;
+        while (end < n && type[end] == Percent) ++end;
+        if (end == i) { if (type[i] == Plus || type[i] == Comma) type[i] = Neutral; ++i; continue; }
+        const bool digits = (i > 0 && type[i - 1] == Digit) || (end < n && type[end] == Digit);
+        for (; i < end; ++i) type[i] = digits ? Digit : Neutral;
+    }
+    strong = L;
+    for (size_t i = 0; i < n; ++i) {   // W7
+        if (type[i] == L || type[i] == R || type[i] == Arabic) strong = type[i];
+        else if (type[i] == Digit && strong == L) type[i] = L;
+    }
+    for (size_t i = 0; i < n; ) {      // N1, N2, I1
+        size_t end = i;
+        while (end < n && type[end] == Neutral) ++end;
+        if (end == i) { level[i] = type[i] == L ? 0 : type[i] == R || type[i] == Arabic ? 1 : 2; ++i; continue; }
+        const bool right = i > 0 && end < n && type[i - 1] != L && type[end] != L;
+        for (; i < end; ++i) level[i] = right ? 1 : 0;
+    }
+    return level;
+}
+
+/* The glyphs of `run`, one source per character, in the order they are drawn.
+ * The caller holds the FreeType lock. */
+std::vector<PlacedGlyph> ShapeRun(const std::vector<GlyphSource>& run)
+{
+    struct Piece { unsigned char level; size_t begin, end; };
+    std::vector<Piece> pieces;
+    std::vector<PlacedGlyph> placed;
+    placed.reserve(run.size() + 4);
+    std::vector<uint32_t> text;
+    text.reserve(run.size());
+    for (const GlyphSource& src : run) text.push_back(src.codePoint);
+
+    hb_unicode_funcs_t* const unicode = hb_unicode_funcs_get_default();
+    const std::vector<unsigned char> level = Levels(text, unicode);
+    hb_buffer_t* const buffer = hb_buffer_create();
+    static const hb_feature_t kNotKerned[] = {
+        { HB_TAG('k','e','r','n'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+    };
+    static const hb_feature_t kKernedOnly[] = {
+        { HB_TAG('l','i','g','a'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+        { HB_TAG('c','l','i','g'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+        { HB_TAG('c','a','l','t'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+    };
+
+    size_t first = 0;
+    while (first < run.size()) {
+        const FontFaceImpl* const impl = run[first].impl;
+        hb_script_t script = HB_SCRIPT_COMMON;
+        bool shaped = false;
+        size_t last = first;
+        for (; last < run.size() && run[last].impl == impl && level[last] == level[first]; ++last) {
+            const hb_script_t s = hb_unicode_script(unicode, text[last]);
+            if (s != HB_SCRIPT_COMMON && s != HB_SCRIPT_INHERITED && s != HB_SCRIPT_UNKNOWN) {
+                if (script == HB_SCRIPT_COMMON) script = s;
+                else if (s != script) break;
+            }
+            shaped = NeedsShaper(text[last]) || shaped;
+        }
+
+        hb_buffer_clear_contents(buffer);
+        hb_buffer_add_codepoints(buffer, text.data(), (int)text.size(), (unsigned)first, (int)(last - first));
+        hb_buffer_set_script(buffer, script);
+        hb_buffer_set_direction(buffer, level[first] & 1 ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+        /* No language: the font's default forms, whatever the machine's locale. */
+        hb_buffer_set_flags(buffer, HB_BUFFER_FLAG_DO_NOT_INSERT_DOTTED_CIRCLE);
+        hb_font_t* const font = impl->Shaper();
+        if (!shaped) hb_shape(font, buffer, kKernedOnly, 3);
+        else hb_shape(font, buffer, kNotKerned, KernsScript(hb_font_get_face(font), script) ? 0 : 1);
+
+        unsigned count = 0;
+        const hb_glyph_info_t* const infos = hb_buffer_get_glyph_infos(buffer, &count);
+        const hb_glyph_position_t* const at = hb_buffer_get_glyph_positions(buffer, nullptr);
+        pieces.push_back(Piece{ level[first], placed.size(), placed.size() + count });
+        for (unsigned k = 0; k < count; ++k) {
+            /* A simulated bold glyph is a pixel wider (see "GDI's simulated bold"). */
+            const int wider = impl->syntheticBold && at[k].x_advance ? 1 : 0;
+            placed.push_back(PlacedGlyph{ impl, infos[k].codepoint, Round26_6(at[k].x_advance) + wider,
+                                          Round26_6(at[k].x_offset), Round26_6(at[k].y_offset) });
+        }
+        first = last;
+    }
+    hb_buffer_destroy(buffer);
+
+    /* L2; the glyphs inside a piece already stand from left to right. */
+    if (std::all_of(pieces.begin(), pieces.end(), [](const Piece& p) { return p.level == 0; })) return placed;
+    for (unsigned char l = 2; l > 0; --l)
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            size_t end = i;
+            while (end < pieces.size() && pieces[end].level >= l) ++end;
+            std::reverse(pieces.begin() + i, pieces.begin() + end);
+            if (end > i) i = end - 1;
+        }
+    std::vector<PlacedGlyph> ordered;
+    ordered.reserve(placed.size());
+    for (const Piece& p : pieces) ordered.insert(ordered.end(), placed.begin() + p.begin, placed.begin() + p.end);
+    return ordered;
+}
+#endif
+
+} // namespace
+
+// ---------------------------------------------------------------------------
 // Vertical ('@') fonts
 // ---------------------------------------------------------------------------
 //
@@ -1080,6 +1329,14 @@ bool FontFace::TextExtent(const wchar_t* str, int len, SIZE* extent) const
     const bool fallback = PrepareFallbacks(str, len);
     std::lock_guard<std::mutex> g(Library::Get().lock);
 
+#ifdef VSFM_HARFBUZZ
+    if (RunNeedsShaper(str, len)) {
+        for (const PlacedGlyph& p : ShapeRun(Sources(str, len)))
+            extent->cx += p.advance;
+        return true;
+    }
+#endif
+
     const bool keep = m_impl->rotated ? RunKeepsAdvances(str, len) : false;
 
     if (m_impl->rotated && (!keep || fallback)) {
@@ -1189,6 +1446,35 @@ bool FontFace::AppendString(const wchar_t* str, int len, int dx, int dy, GlyphPa
     }
 
     int i = 0;
+#ifdef VSFM_HARFBUZZ
+    if (RunNeedsShaper(str, len)) {
+        int penPx = 0;
+        for (const PlacedGlyph& p : ShapeRun(Sources(str, len))) {
+            if (const CachedGlyph* cg = p.impl->GetCachedGlyph(p.glyph)) {
+                path.points.reserve(path.points.size() + cg->cmds.size());
+                path.types.reserve(path.types.size() + cg->cmds.size());
+                if (m_impl->rotated) {
+                    const RotatedGlyph rg = MeasureRotated(p.impl, *cg, std::fabs(b.cosA),
+                                                           std::fabs(b.sinA), m_metrics.ascent);
+                    b.halfWidth = rg.width / 2.0;
+                    b.pivotX = dx + penPx + p.x + rg.Left(b.sinA);
+                    b.originY = dy - p.y;
+                    for (const CachedCmd& c : cg->cmds)
+                        b.Emit(c.x, c.y, c.type);
+                } else {
+                    const int baseX = dx + penPx + p.x, baseY = b.originY - p.y;
+                    for (const CachedCmd& c : cg->cmds) {
+                        path.points.push_back(POINT{ baseX + Round26_6(c.x), baseY - Round26_6(c.y) });
+                        path.types.push_back(c.type);
+                    }
+                }
+            }
+            penPx += p.advance;
+        }
+        b.penX = (FT_Pos)penPx << 6;
+        rotatedPen = penPx;
+    } else
+#endif
     if (!m_impl->rotated && !m_impl->vertical && !fallback) {
         const FontFaceImpl* impl = m_impl.get();
         int penPx = 0;
@@ -2254,6 +2540,15 @@ bool FontFace::PrepareFallbacks(const wchar_t* str, int len) const
     return anyFallback;
 }
 
+std::vector<GlyphSource> FontFace::Sources(const wchar_t* str, int len) const
+{
+    std::vector<GlyphSource> run;
+    run.reserve((size_t)len);
+    int i = 0;
+    while (i < len) run.push_back(Resolve(NextCodePoint(str, len, i)));
+    return run;
+}
+
 bool FontFace::RunUsesFallback(const wchar_t* str, int len) const
 {
     int i = 0;
@@ -2442,8 +2737,10 @@ bool FontEngine::SetupSize(FontFaceImpl* impl, const FontDesc& desc, FontMetrics
         em = -(long long)requested;
     }
     /* Absurd sizes from a script (\fs99999999) are clamped rather than
-     * overflowing; nothing that large is visible anyway. */
-    const int emPixels = em < 1 ? 1 : (em > 16384 ? 16384 : (int)em);
+     * overflowing; nothing that large is visible anyway. RTS asks for 64
+     * pixels to one of the picture, so the limit has to be FreeType's own:
+     * 16384 would stop at \fs256, at \fs128 on a picture twice the script. */
+    const int emPixels = em < 1 ? 1 : (em > 65535 ? 65535 : (int)em);
 
     if (FT_Set_Pixel_Sizes(f, 0, (FT_UInt)emPixels) != 0) return false;
     impl->emSize = emPixels;

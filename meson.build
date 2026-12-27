@@ -1,5 +1,5 @@
 project('vsfiltermod', 'c', 'cpp',
-    version : '1.4.0-hikari.3',
+    version : '1.4.0-hikari.4',
     license : 'GPL-2.0-or-later',
     meson_version : '>=0.59.0',
     default_options : [
@@ -113,6 +113,14 @@ deps = []
 deps += dependency('freetype2', version : '>=2.8', fallback : ['freetype2', 'freetype_dep'])
 deps += dependency('libpng', version : '>=1.6', fallback : ['libpng', 'libpng_dep'])
 deps += dependency('threads')
+
+# Thai, Arabic, Devanagari ...: which form a letter takes and where its marks
+# stand is in the font's tables. GDI has Uniscribe read them; here HarfBuzz.
+harfbuzz_dep = dependency('harfbuzz', version : '>=3.0', required : get_option('harfbuzz'), fallback : ['harfbuzz', 'libharfbuzz_dep'])
+if harfbuzz_dep.found()
+    deps += harfbuzz_dep
+    add_project_arguments('-DVSFM_HARFBUZZ', language : ['c', 'cpp'])
+endif
 
 font_backend = get_option('font_backend')
 if font_backend == 'auto'
@@ -532,6 +540,7 @@ endif
 
 summary({
     'font backend'   : font_backend,
+    'HarfBuzz'       : harfbuzz_dep.found(),
     'target'         : host_system + '/' + host_cpu,
     'DirectShow'     : enable_dshow,
     'BDN+XML writer' : get_option('bdnxml'),
