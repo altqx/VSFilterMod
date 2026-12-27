@@ -1,5 +1,5 @@
 project('vsfiltermod', 'c', 'cpp',
-    version : '1.4.0-hikari.4',
+    version : '1.4.0-hikari.5',
     license : 'GPL-2.0-or-later',
     meson_version : '>=0.59.0',
     default_options : [
@@ -182,6 +182,10 @@ vsfm_src = files(
     'src/subtitles/VobSubImage.cpp',
 ) + font_src
 
+if host_system == 'linux'
+    vsfm_src += files('src/compat/glibc_compat.c')
+endif
+
 # The version lives in the project() call above and nowhere else: it is
 # configured into vsfm_version.h (and, on Windows, the file properties).
 version_parts = meson.project_version().split('-')[0].split('.')
@@ -358,6 +362,9 @@ endif
 plugin_link_args = []
 if host_system != 'windows' and host_system != 'darwin'
     plugin_link_args += cxx.get_supported_link_arguments('-Wl,--exclude-libs,ALL')
+endif
+if host_system == 'linux'
+    plugin_link_args += cxx.get_supported_link_arguments('-Wl,--wrap=hypotf')
 endif
 
 if enable_dshow
