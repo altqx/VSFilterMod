@@ -15,5 +15,8 @@ option('avisynth', type : 'boolean', value : true,
 option('vapoursynth', type : 'boolean', value : true,
     description : 'Include the VapourSynth entry point (vsfm.TextSubMod) in the plugin')
 
+option('harfbuzz', type : 'feature', value : 'auto',
+    description : 'Lay out Thai, Arabic, Devanagari and the like with HarfBuzz, as Uniscribe does for GDI')
+
 option('directshow', type : 'feature', value : 'auto',
     description : 'Include the Windows DirectShow filter (DirectVobSub) in vsfiltermod.dll (MSVC only)')

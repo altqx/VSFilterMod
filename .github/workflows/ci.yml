@@ -16,9 +16,25 @@ concurrency:
 # FreeType. Its optional dependencies are off; none affect outlines.
 env:
   SUBPROJECT_ARGS: >-
-    --force-fallback-for=freetype2,libpng
+    --force-fallback-for=freetype2,libpng,harfbuzz
+    -Dharfbuzz=enabled
     -Dfreetype2:default_library=static
     -Dlibpng:default_library=static
+    -Dharfbuzz:default_library=static
+    -Dharfbuzz:freetype=enabled
+    -Dharfbuzz:glib=disabled
+    -Dharfbuzz:gobject=disabled
+    -Dharfbuzz:cairo=disabled
+    -Dharfbuzz:icu=disabled
+    -Dharfbuzz:graphite=disabled
+    -Dharfbuzz:graphite2=disabled
+    -Dharfbuzz:coretext=disabled
+    -Dharfbuzz:gdi=disabled
+    -Dharfbuzz:directwrite=disabled
+    -Dharfbuzz:docs=disabled
+    -Dharfbuzz:tests=disabled
+    -Dharfbuzz:utilities=disabled
+    -Dharfbuzz:introspection=disabled
     -Dfreetype2:harfbuzz=disabled
     -Dfreetype2:brotli=disabled
     -Dfreetype2:bzip2=disabled
@@ -246,8 +262,8 @@ jobs:
             fi
             echo "highest glibc symbol version: $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
           done
-          if nm -D --defined-only "${{ matrix.plugin }}" | grep -E ' (FT_|png_)'; then
-            echo "::error::the plugin exports FreeType or libpng symbols"
+          if nm -D --defined-only "${{ matrix.plugin }}" | grep -E ' (FT_|png_|hb_)'; then
+            echo "::error::the plugin exports FreeType, libpng or HarfBuzz symbols"
             exit 1
           fi
 
@@ -346,11 +362,12 @@ jobs:
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-harfbuzz
             mingw-w64-x86_64-libpng
             python
 
       - name: Configure
-        run: meson setup build
+        run: meson setup build -Dharfbuzz=enabled
 
       - name: Build
         run: meson compile -C build
@@ -405,11 +422,11 @@ jobs:
           python -m pip install --upgrade meson ninja
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libfreetype-dev libpng-dev libfontconfig1-dev fonts-dejavu-core
+            pkg-config libfreetype-dev libharfbuzz-dev libpng-dev libfontconfig1-dev fonts-dejavu-core
 
       - name: Configure
         run: >
-          meson setup build -Dbuildtype=debugoptimized
+          meson setup build -Dharfbuzz=enabled -Dbuildtype=debugoptimized
           -Db_sanitize=address,undefined -Db_lundef=false
 
       - name: Build
